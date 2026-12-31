@@ -2,8 +2,8 @@
 
 # Flock
 
-[![Hex version](https://img.shields.io/hexpm/v/flock.svg)](https://hex.pm/packages/flock)
-[![HexDocs](https://img.shields.io/badge/HexDocs-documentation-6942d6)](https://hexdocs.pm/flock/)
+[![Hex version](https://img.shields.io/hexpm/v/ex_flock.svg)](https://hex.pm/packages/ex_flock)
+[![HexDocs](https://img.shields.io/badge/HexDocs-documentation-6942d6)](https://hexdocs.pm/ex_flock/)
 [![CI](https://github.com/ideia4it/flock/actions/workflows/ci.yml/badge.svg)](https://github.com/ideia4it/flock/actions/workflows/ci.yml)
 ![Required line coverage](https://img.shields.io/badge/coverage%20gate-100%25-268657)
 ![Credo](https://img.shields.io/badge/Credo-strict-6942d6)
@@ -18,7 +18,7 @@ Run a scheduler on one Elixir node, or distribute a worker per account across se
 Add Flock to your dependencies in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:flock, "~> 0.1.0"}
+{:ex_flock, "~> 0.1.0"}
 ```
 
 For an application with an existing Repo, add two entries after the Repo in your supervision tree. Start the same tree on each eligible node.
