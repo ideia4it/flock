@@ -98,6 +98,10 @@ Call `Flock.drain/0` before shutting down the old node. Pause intake first. Drai
 
 ## Explore and verify
 
+- Flock logo in [PNG](assets/flock.png) and [SVG](assets/flock.svg)
+
+- [Telemetry events and live cluster snapshots](docs/telemetry.md)
+
 - [Architecture, configuration and shutdown](docs/architecture.md)
 - [Test journeys and known limits](docs/test-journeys.md)
 - [Performance measurements and load testing](docs/performance.md)

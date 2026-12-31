@@ -1,7 +1,7 @@
 defmodule Flock.Coordinator do
   @moduledoc false
   use GenServer, shutdown: :infinity
-  alias Flock.{Discovery, Handoff, Placement, Session, Transfer}
+  alias Flock.{Discovery, Handoff, Metrics, Placement, Session, Transfer}
 
   def start_link({options, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
@@ -51,11 +51,13 @@ defmodule Flock.Coordinator do
       failures: 0
     }
 
+    :pg.join(Flock.Groups, {state.namespace, :metrics}, self())
     send(self(), :tick)
     {:ok, state}
   end
 
   @impl true
+  def handle_call(:metrics, _, state), do: {:reply, Metrics.row(state, status(state)), state}
   def handle_call(:namespace, _, state), do: {:reply, state.namespace, state}
   def handle_call(:status, _, state), do: {:reply, status(state), state}
 
@@ -163,10 +165,7 @@ defmodule Flock.Coordinator do
     if match?(%{pid: ^pid}, state.active[lock_id]) do
       entry = state.wanted[lock_id]
 
-      with {:ok, snapshot} <- Handoff.capture(pid, entry, :checkpoint, nil) do
-        Handoff.save(state.namespace, entry, snapshot)
-      end
-
+      checkpoint(state, pid, entry)
       schedule_checkpoint(entry, lock_id, pid)
     end
 
@@ -194,6 +193,7 @@ defmodule Flock.Coordinator do
     else
       state = if status(state) == :ready, do: reconcile(state), else: state
 
+      Metrics.sample(state, status(state))
       delay = min(5000, state.interval * Integer.pow(2, min(state.failures, 6)))
       Process.send_after(self(), :tick, delay + :rand.uniform(max(1, div(delay, 4))))
       {:noreply, state}
@@ -256,6 +256,7 @@ defmodule Flock.Coordinator do
         {:noreply, state}
 
       {lock_id, _} ->
+        Metrics.emit(state, [:child, :stop], %{reason: :exit})
         {:noreply, release(%{state | active: Map.delete(state.active, lock_id)}, lock_id)}
     end
   end
@@ -269,9 +270,12 @@ defmodule Flock.Coordinator do
     with {:ok, session} <- Session.start_link(state.connection_options),
          :ok <- handshake(session, state) do
       :pg.join(Flock.Groups, {state.namespace, :ready}, self())
+      Metrics.emit(state, [:session, :change], %{status: :ready})
       %{state | session: session, failures: 0}
     else
-      _ -> %{state | failures: state.failures + 1}
+      _ ->
+        Metrics.emit(state, [:session, :change], %{status: :failed})
+        %{state | failures: state.failures + 1}
     end
   end
 
@@ -296,7 +300,10 @@ defmodule Flock.Coordinator do
     Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
     Process.exit(state.session, :shutdown)
     state = Enum.reduce(Map.keys(state.incoming), state, &clear_snapshot(&2, &1))
-    %{state | active: %{}, session: nil}
+    state = %{state | active: %{}, session: nil}
+    Metrics.emit(state, [:session, :change], %{status: status(state)})
+    Metrics.sample(state, status(state))
+    state
   end
 
   defp reconcile(state) do
@@ -314,7 +321,12 @@ defmodule Flock.Coordinator do
   defp migrate(state, lock_id, reason, destination) do
     case {state.active[lock_id], state.wanted[lock_id]} do
       {%{pid: pid}, %{handoff: %{enabled: true}} = entry} ->
-        case Transfer.prepare(state.namespace, lock_id, pid, entry, reason, destination) do
+        result =
+          Metrics.timed(state, [:handoff, :transfer], %{reason: reason}, fn ->
+            Transfer.prepare(state.namespace, lock_id, pid, entry, reason, destination)
+          end)
+
+        case result do
           {:ok, target, token} ->
             state = relinquish(state, lock_id)
             send(target, {:commit, lock_id, token})
@@ -369,7 +381,12 @@ defmodule Flock.Coordinator do
   defp waiting_for_transfer?(_, _, _), do: false
 
   defp acquire(state, lock_id, entry) do
-    case Session.try_lock(state.session, lock_id, state.timeout) do
+    result =
+      Metrics.timed(state, [:lock, :attempt], %{}, fn ->
+        Session.try_lock(state.session, lock_id, state.timeout)
+      end)
+
+    case result do
       {:ok, true} -> start_child(state, lock_id, entry)
       {:ok, false} -> clear_snapshot(state, lock_id)
       _ -> disconnect(state)
@@ -390,7 +407,7 @@ defmodule Flock.Coordinator do
            DynamicSupervisor.start_child(state.worker_supervisor, spec) do
       pid = elem(result, 1)
 
-      if snapshot == :not_found or Handoff.restore(pid, entry, elem(snapshot, 1)) == :ok do
+      if snapshot == :not_found or restore(state, pid, entry, elem(snapshot, 1)) == :ok do
         schedule_checkpoint(entry, lock_id, pid)
         register(clear_snapshot(state, lock_id), lock_id, pid, entry.key)
       else
@@ -398,8 +415,24 @@ defmodule Flock.Coordinator do
         release(state, lock_id)
       end
     else
-      _ -> release(state, lock_id)
+      _ ->
+        Metrics.emit(state, [:child, :failure], %{reason: :startup})
+        release(state, lock_id)
     end
+  end
+
+  defp restore(state, pid, entry, snapshot) do
+    Metrics.timed(state, [:handoff, :restore], %{}, fn ->
+      Handoff.restore(pid, entry, snapshot)
+    end)
+  end
+
+  defp checkpoint(state, pid, entry) do
+    Metrics.timed(state, [:checkpoint, :save], %{}, fn ->
+      with {:ok, snapshot} <- Handoff.capture(pid, entry, :checkpoint, nil) do
+        Handoff.save(state.namespace, entry, snapshot)
+      end
+    end)
   end
 
   defp schedule_checkpoint(%{handoff: %{interval: interval}}, lock_id, pid)
@@ -412,8 +445,7 @@ defmodule Flock.Coordinator do
     ref = Process.monitor(pid)
     :pg.join(Flock.Groups, {state.namespace, :worker, key}, pid)
 
-    :telemetry.execute([:flock, :child, :start], %{count: 1}, %{
-      namespace: state.namespace,
+    Metrics.emit(state, [:child, :start], %{
       key: key,
       pid: pid
     })
@@ -428,6 +460,7 @@ defmodule Flock.Coordinator do
       do: DynamicSupervisor.terminate_child(state.worker_supervisor, worker.pid)
 
     :pg.leave(Flock.Groups, {state.namespace, :worker, worker.key}, worker.pid)
+    Metrics.emit(state, [:child, :stop], %{reason: :shutdown})
   end
 
   defp remove(state, lock_id) do
