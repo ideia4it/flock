@@ -2,7 +2,7 @@ defmodule Flock.HandoffTest do
   use ExUnit.Case
   import FlockLab
   alias Flock.Handoff.Context
-  alias FlockLab.{MemoryStore, Resumable}
+  alias FlockLab.{MemoryStore, Resumable, Unreliable}
 
   setup do
     start_supervised!(%{
@@ -121,5 +121,40 @@ defmodule Flock.HandoffTest do
     send(Flock, {:commit, lock_id, token})
     assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
     assert GenServer.call(Flock.whereis(:video), :read) == 0
+  end
+
+  defp offer_to_failing_worker do
+    switch = start_supervised!({Agent, fn -> {:error, :offline} end})
+    lock_id = Flock.Session.id(FlockLab, :video)
+    {:ok, admin} = Postgrex.start_link(config())
+    Postgrex.query!(admin, "SELECT pg_advisory_lock($1)", [lock_id])
+
+    start_supervised!(Flock.singleton({Unreliable, {self(), switch}}, key: :video, handoff: true))
+
+    token = make_ref()
+    snapshot = {%Context{reason: :manual, version: 1}, 55}
+    assert :ok = GenServer.call(Flock, {:stage, lock_id, token, snapshot})
+    Postgrex.query!(admin, "SELECT pg_advisory_unlock($1)", [lock_id])
+    GenServer.stop(admin)
+    send(Flock, {:commit, lock_id, token})
+    assert_receive {:attempt, ^switch}, 500
+    {switch, lock_id, token}
+  end
+
+  test "a transferred snapshot survives a failed start and reaches the next attempt" do
+    {switch, _, _} = offer_to_failing_worker()
+    Agent.update(switch, fn _ -> :ok end)
+    assert_receive {:restore, pid, %Context{reason: :manual}, 55}, 500
+    assert eventually(fn -> Flock.whereis(:video) == pid end)
+    assert GenServer.call(pid, :read) == 55
+  end
+
+  test "a node that cannot start the worker stops reserving it at the deadline" do
+    {_, lock_id, token} = offer_to_failing_worker()
+    group = {FlockLab, :receiving, lock_id}
+    assert :pg.get_members(Flock.Groups, group) == [Process.whereis(Flock)]
+    send(Flock, {:expire, lock_id, token})
+    assert :ready = Flock.status()
+    assert :pg.get_members(Flock.Groups, group) == []
   end
 end

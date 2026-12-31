@@ -86,7 +86,8 @@ defmodule Flock.Coordinator do
          not Map.has_key?(state.active, lock_id) and not Map.has_key?(state.incoming, lock_id) do
       :pg.join(Flock.Groups, {state.namespace, :receiving, lock_id}, self())
       Process.send_after(self(), {:expire, lock_id, token}, 30_000)
-      {:reply, :ok, put_in(state.incoming[lock_id], {token, snapshot})}
+      offer = %{token: token, snapshot: snapshot, committed: false}
+      {:reply, :ok, put_in(state.incoming[lock_id], offer)}
     else
       {:reply, :error, state}
     end
@@ -147,8 +148,8 @@ defmodule Flock.Coordinator do
   @impl true
   def handle_info({:commit, lock_id, token}, state) do
     case state.incoming[lock_id] do
-      {^token, snapshot} ->
-        state = put_in(state.incoming[lock_id], {:committed, snapshot})
+      %{token: ^token} ->
+        state = put_in(state.incoming[lock_id].committed, true)
         {:noreply, claim(state, lock_id, %{lock_id => node()})}
 
       _ ->
@@ -156,8 +157,10 @@ defmodule Flock.Coordinator do
     end
   end
 
+  # The deadline covers committed offers too. Peers defer to this reservation, so
+  # it must end even when the worker cannot start here.
   def handle_info({:expire, lock_id, token}, state) do
-    if match?({^token, _}, state.incoming[lock_id]) do
+    if match?(%{token: ^token}, state.incoming[lock_id]) do
       {:noreply, clear_snapshot(state, lock_id)}
     else
       {:noreply, state}
@@ -377,7 +380,7 @@ defmodule Flock.Coordinator do
   defp waiting_for_transfer?(state, lock_id, %{handoff: %{enabled: true}}) do
     case state.incoming[lock_id] do
       nil -> :pg.get_members(Flock.Groups, {state.namespace, :receiving, lock_id}) != []
-      {token, _} -> is_reference(token)
+      offer -> not offer.committed
     end
   end
 
@@ -399,7 +402,7 @@ defmodule Flock.Coordinator do
   defp start_child(state, lock_id, entry) do
     snapshot =
       case state.incoming[lock_id] do
-        {:committed, snapshot} -> {:ok, snapshot}
+        %{snapshot: snapshot} -> {:ok, snapshot}
         nil -> Handoff.load(state.namespace, entry)
       end
 
@@ -414,8 +417,9 @@ defmodule Flock.Coordinator do
         schedule_checkpoint(entry, lock_id, pid)
         register(clear_snapshot(state, lock_id), lock_id, pid, entry.key)
       else
+        # Retrying the same snapshot would fail again. Fall back to the checkpoint.
         DynamicSupervisor.terminate_child(state.worker_supervisor, pid)
-        release(state, lock_id)
+        release(clear_snapshot(state, lock_id), lock_id)
       end
     else
       _ ->
