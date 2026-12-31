@@ -2,6 +2,8 @@
 
 # Flock
 
+[![Hex version](https://img.shields.io/hexpm/v/flock.svg)](https://hex.pm/packages/flock)
+[![HexDocs](https://img.shields.io/badge/HexDocs-documentation-6942d6)](https://hexdocs.pm/flock/)
 [![CI](https://github.com/ideia4it/flock/actions/workflows/ci.yml/badge.svg)](https://github.com/ideia4it/flock/actions/workflows/ci.yml)
 ![Required line coverage](https://img.shields.io/badge/coverage%20gate-100%25-268657)
 ![Credo](https://img.shields.io/badge/Credo-strict-6942d6)
@@ -9,11 +11,15 @@
 
 Run a scheduler on one Elixir node, or distribute a worker per account across several nodes. Flock uses PostgreSQL session advisory locks to coordinate starts. Your workers keep their ordinary OTP child specs. Flock creates no tables.
 
-**Pre-release.** The library can restart a process on another node. Its memory stays behind. Persist any progress you need to recover and make external effects idempotent.
+**Recovery.** Flock can restart a process on another node. By default, the new process starts with fresh state. Persist any progress you need to recover and make external effects idempotent.
 
 ## Get started with one recovery worker
 
-To use the checkout from another Mix project before the Hex release, add `{:flock, path: "../flock"}` to its dependencies.
+Add Flock to your dependencies in `mix.exs` and run `mix deps.get`.
+
+```elixir
+{:flock, "~> 0.1.0"}
+```
 
 For an application with an existing Repo, add two entries after the Repo in your supervision tree. Start the same tree on each eligible node.
 
