@@ -344,4 +344,43 @@ defmodule FlockTest do
     assert {:error, :conflict} = GenServer.call(Pool, {:add, :race, other})
     assert_receive {:started, _}, 750
   end
+
+  # Each caller is a separate process, as in two overlapping ensure_child calls.
+  defp add_from(caller, key, spec) do
+    Agent.get(caller, fn _ -> GenServer.call(Pool, {:add, key, spec}) end)
+  end
+
+  defp callers do
+    for id <- [:first, :second], do: start_supervised!({Agent, fn -> id end}, id: id)
+  end
+
+  test "a declaration disappears only after every overlapping request has failed" do
+    start_supervised!({PoolAPI, name: Pool})
+    spec = Supervisor.child_spec({Worker, self()}, [])
+    [first, second] = callers()
+    assert :added = add_from(first, :shared, spec)
+    assert :ok = add_from(second, :shared, spec)
+    assert_receive {:started, worker}, 750
+    monitor = Process.monitor(worker)
+
+    send(Pool, {:rollback, :shared, first})
+    assert Map.has_key?(:sys.get_state(Pool).specs, :shared)
+    assert GenServer.call(worker, :ping) == :pong
+
+    send(Pool, {:rollback, :shared, second})
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :shutdown}, 500
+    assert :sys.get_state(Pool).specs == %{}
+  end
+
+  test "a late confirmation cannot settle a request that replaced it" do
+    start_supervised!({PoolAPI, name: Pool})
+    spec = Supervisor.child_spec({Worker, self()}, [])
+    [first, second] = callers()
+    assert :added = add_from(first, :replaced, spec)
+    assert :ok = PoolAPI.terminate_child(Pool, :replaced)
+    assert :added = add_from(second, :replaced, spec)
+    send(Pool, {:commit, :replaced, first})
+    send(Pool, {:rollback, :replaced, second})
+    assert :sys.get_state(Pool).specs == %{}
+  end
 end

@@ -66,7 +66,7 @@ defmodule Flock.DynamicSupervisor do
 
     targets = members(namespace, pool)
 
-    with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec, []) do
+    with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec) do
       await({namespace, :worker, key}, Keyword.get(options, :timeout, 1000))
     end
   end
@@ -120,26 +120,20 @@ defmodule Flock.DynamicSupervisor do
     |> Enum.sort()
   end
 
-  defp add([], _, _, _), do: :ok
-
-  defp add([pid | rest], key, spec, added) do
-    case request(pid, {:add, key, spec}) do
-      :ok ->
-        add(rest, key, spec, added)
-
-      :added ->
-        add(rest, key, spec, [pid | added])
-
-      error ->
-        Enum.each(added, &request(&1, {:remove, key}))
-        error
-    end
+  # Each member keeps the declaration tentative until this caller settles it. The
+  # outcome also reaches a member that timed out, because signals stay in order.
+  # Plain messages keep 0.1.0 members alive during a rolling upgrade.
+  defp add(targets, key, spec) do
+    result = broadcast(targets, {:add, key, spec})
+    outcome = if result == :ok, do: :commit, else: :rollback
+    Enum.each(targets, &send(&1, {outcome, key, self()}))
+    result
   end
 
   defp broadcast(targets, message) do
     Enum.reduce_while(targets, :ok, fn pid, _ ->
       case request(pid, message) do
-        :ok -> {:cont, :ok}
+        reply when reply in [:ok, :added] -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)
