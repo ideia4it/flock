@@ -3,7 +3,7 @@ defmodule Flock.MixProject do
 
   def project do
     [
-      app: :ex_flock,
+      app: :flock_otp,
       version: "0.1.0",
       elixir: "~> 1.17",
       test_coverage: [summary: [threshold: 100]],

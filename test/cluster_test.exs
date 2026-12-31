@@ -15,7 +15,7 @@ defmodule Flock.ClusterTest do
     {:ok, peer, remote} = :peer.start(opts)
     on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
     :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
-    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:ex_flock])
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:flock_otp])
     :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/peer.exs")])
     :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/resumable.exs")])
     %{peer: peer, remote: remote}
