@@ -71,7 +71,7 @@ defmodule Flock.Coordinator do
       owners = Map.put_new_lazy(s.owners, owner, fn -> Process.monitor(owner) end)
       entry = %{owner: owner, key: key, spec: spec, misses: 0}
       s = %{s | owners: owners, wanted: Map.put(s.wanted, id, entry)}
-      {:reply, :ok, claim(s, id)}
+      {:reply, :ok, s, {:continue, {:claim, id}}}
     end
   end
 
@@ -83,6 +83,9 @@ defmodule Flock.Coordinator do
       _ -> {:reply, :ok, s}
     end
   end
+
+  @impl true
+  def handle_continue({:claim, id}, s), do: {:noreply, claim(s, id)}
 
   defp status(s) do
     cond do

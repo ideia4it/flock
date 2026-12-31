@@ -18,6 +18,12 @@ defmodule Flock do
 
   @impl true
   def init(opts) do
+    # Lookup must work from inside a child init, while the coordinator is waiting.
+    :persistent_term.put(
+      {Flock, Keyword.get(opts, :name, Flock)},
+      Keyword.fetch!(opts, :namespace)
+    )
+
     latch = :atomics.new(1, [])
     Supervisor.init([{Flock.Coordinator, {opts, latch}}], strategy: :one_for_one)
   end
@@ -43,7 +49,7 @@ defmodule Flock do
 
   @doc "Returns a local or remote PID from the connected BEAM group, or nil."
   def whereis(key, server \\ __MODULE__) do
-    ns = GenServer.call(server, :namespace)
+    ns = :persistent_term.get({Flock, server})
     :pg.get_members(Flock.Groups, {ns, :worker, key}) |> List.first()
   end
 
@@ -52,7 +58,7 @@ defmodule Flock do
 
   @doc "Lists currently connected coordinator PIDs in this namespace."
   def members(server \\ __MODULE__) do
-    ns = GenServer.call(server, :namespace)
+    ns = :persistent_term.get({Flock, server})
     :pg.get_members(Flock.Groups, {ns, :ready})
   end
 end

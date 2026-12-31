@@ -16,7 +16,9 @@ defmodule Flock.DynamicSupervisor do
     spec = Supervisor.child_spec(child, [])
     {server, ns} = GenServer.call(pool, :info)
 
-    with :ok <- broadcast(ns, pool, {:add, key, spec}) do
+    targets = members(ns, pool)
+
+    with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec, []) do
       await(server, key, System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 1000))
     end
   end
@@ -41,17 +43,46 @@ defmodule Flock.DynamicSupervisor do
   @doc "Withdraws a key on currently connected pool members. Stop its source of redeclarations first."
   def terminate_child(pool, key) do
     {_, ns} = GenServer.call(pool, :info)
-    broadcast(ns, pool, {:remove, key})
+    owner = :pg.get_members(Flock.Groups, {ns, :worker, key}) |> List.first()
+
+    members(ns, pool)
+    |> Enum.sort_by(fn pid -> is_pid(owner) and node(pid) == node(owner) end)
+    |> broadcast({:remove, key})
   end
 
-  defp broadcast(ns, pool, msg) do
-    :pg.get_members(Flock.Groups, {ns, :pool, pool})
-    |> Enum.reduce_while(:ok, fn pid, _ ->
-      case GenServer.call(pid, msg, :infinity) do
+  defp members(ns, pool) do
+    [Process.whereis(pool) | :pg.get_members(Flock.Groups, {ns, :pool, pool})]
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp add([], _, _, _), do: :ok
+
+  defp add([pid | rest], key, spec, added) do
+    case request(pid, {:add, key, spec}) do
+      :ok ->
+        add(rest, key, spec, added)
+
+      :added ->
+        add(rest, key, spec, [pid | added])
+
+      error ->
+        Enum.each(added, &request(&1, {:remove, key}))
+        error
+    end
+  end
+
+  defp broadcast(targets, msg) do
+    Enum.reduce_while(targets, :ok, fn pid, _ ->
+      case request(pid, msg) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)
+  end
+
+  defp request(pid, msg) do
+    GenServer.call(pid, msg)
   catch
     :exit, _ -> {:error, :unavailable}
   end

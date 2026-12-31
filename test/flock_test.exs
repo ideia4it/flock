@@ -31,6 +31,7 @@ defmodule FlockTest do
   test "a crash restarts the child but a drain prevents resurrection" do
     start_supervised!(Flock.singleton({Worker, self()}, key: :leader))
     assert_receive {:started, first}, 750
+    assert eventually(fn -> Flock.whereis(:leader) == first end)
     assert GenServer.call(Flock.via(:leader), :ping) == :pong
     Process.exit(first, :kill)
     assert_receive {:started, second}, 750
@@ -249,11 +250,11 @@ defmodule FlockTest do
 
     start_supervised!(Flock.singleton({Worker, self()}, flock: Backup))
     assert :sys.get_state(Backup).active == %{}
-    assert owner == Flock.whereis(Worker, Backup)
+    assert eventually(fn -> owner == Flock.whereis(Worker, Backup) end)
     :ok = Flock.drain()
     assert_receive {:started, successor}, 750
     refute Process.alive?(owner)
-    assert successor == Flock.whereis(Worker, Backup)
+    assert eventually(fn -> successor == Flock.whereis(Worker, Backup) end)
     assert :draining == Flock.status()
   end
 
@@ -263,5 +264,60 @@ defmodule FlockTest do
       assert winner == Flock.Balancer.choose_node(k, [:b, :a])
       assert Flock.Balancer.choose_node(k, [:a, :b, :c]) in [winner, :c]
     end
+  end
+
+  test "withdrawal persists while the coordinator is down", %{root: root} do
+    start_supervised!({PoolAPI, name: Pool})
+    spec = {Worker, self()}
+    assert {:ok, _} = PoolAPI.ensure_child(Pool, spec, key: :removed)
+    Supervisor.terminate_child(root, Flock.Coordinator)
+    assert eventually(fn -> :pg.get_members(Flock.Groups, {"test", :pool, Pool}) == [] end)
+    assert {:error, :unavailable} = PoolAPI.ensure_child(Pool, spec, key: :another)
+    assert :ok = PoolAPI.terminate_child(Pool, :removed)
+    {:ok, _} = Supervisor.restart_child(root, Flock.Coordinator)
+    assert eventually(fn -> :pg.get_members(Flock.Groups, {"test", :pool, Pool}) != [] end)
+    assert :sys.get_state(Flock).wanted == %{}
+  end
+
+  test "worker startup can look up a sibling without blocking the coordinator" do
+    start_supervised!({PoolAPI, name: Pool})
+    {:ok, healthy} = PoolAPI.ensure_child(Pool, {Worker, self()}, key: :healthy)
+
+    {:ok, other} =
+      PoolAPI.ensure_child(Pool, {Agent, fn -> Flock.whereis(:healthy) end}, key: :dependent)
+
+    assert ^healthy = Agent.get(other, & &1)
+    assert Process.alive?(healthy)
+  end
+
+  test "an incompatible declaration on a later member cannot leave a rejected spec" do
+    start_supervised!({PoolAPI, name: Pool})
+
+    start_supervised!(
+      {Flock, name: Backup, namespace: "test", connection: config(), interval: 25},
+      id: Backup
+    )
+
+    standby = start_supervised!({PoolAPI, name: Other, flock: Backup})
+    :pg.join(Flock.Groups, {"test", :pool, Pool}, standby)
+    start_supervised!(Flock.singleton({Worker, self()}, flock: Backup, key: :k))
+    assert_receive {:started, _}, 750
+    assert {:error, :conflict} = PoolAPI.ensure_child(Pool, {Agent, &Map.new/0}, key: :k)
+    assert :sys.get_state(Pool).specs == %{}
+    assert :sys.get_state(Other).specs == %{}
+    assert :ok = Flock.drain(Backup)
+    send(Flock, :tick)
+    assert :sys.get_state(Flock).wanted == %{}
+  end
+
+  test "two requests that pass preflight cannot replace one another" do
+    start_supervised!({PoolAPI, name: Pool})
+    spec = Supervisor.child_spec({Worker, self()}, [])
+    other = Supervisor.child_spec({Agent, &Map.new/0}, [])
+    assert :ok = GenServer.call(Pool, {:check, :race, spec})
+    assert :ok = GenServer.call(Pool, {:check, :race, other})
+    assert :added = GenServer.call(Pool, {:add, :race, spec})
+    assert {:error, :conflict} = GenServer.call(Pool, {:add, :race, other})
+    assert_receive {:started, _}, 750
   end
 end
