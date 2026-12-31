@@ -14,29 +14,35 @@ defmodule Flock.DynamicSupervisor do
   def ensure_child(pool, child, opts) do
     key = Keyword.fetch!(opts, :key)
     spec = Supervisor.child_spec(child, [])
-    {server, ns} = GenServer.call(pool, :info)
+    {_, ns} = GenServer.call(pool, :info)
 
     targets = members(ns, pool)
 
     with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec, []) do
-      await(server, key, System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 1000))
+      await({ns, :worker, key}, Keyword.get(opts, :timeout, 1000))
     end
   end
 
-  defp await(server, key, deadline) do
-    case Flock.whereis(key, server) do
-      nil ->
-        if System.monotonic_time(:millisecond) >= deadline do
-          {:error, :timeout}
-        else
-          receive do
-          after
-            10 -> await(server, key, deadline)
-          end
-        end
+  # The initial snapshot and subscription are atomic, so even a fast start
+  # between broadcasting and waiting cannot be missed.
+  defp await(group, timeout) do
+    {ref, pids} = :pg.monitor(Flock.Groups, group)
 
-      pid ->
-        {:ok, pid}
+    try do
+      case pids do
+        [pid | _] -> {:ok, pid}
+        [] -> wait_for_join(ref, group, timeout)
+      end
+    after
+      :pg.demonitor(Flock.Groups, ref)
+    end
+  end
+
+  defp wait_for_join(ref, group, timeout) do
+    receive do
+      {^ref, :join, ^group, [pid | _]} -> {:ok, pid}
+    after
+      timeout -> {:error, :timeout}
     end
   end
 
