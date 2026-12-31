@@ -30,13 +30,21 @@ A namespace shares one key space across singleton declarations and dynamic pools
 | Option | Meaning |
 | --- | --- |
 | `namespace` | Required. Keep it identical across rolling versions. |
-| `connection` | Postgrex options for one dedicated session. Pass an empty list for environment defaults. |
+| `connection` | Postgrex options for the lock session and optional listener. Pass an empty list for environment defaults. |
 | `repo` | Alternative to connection. Read standard connection settings from a module that exports config/0. The Repo pool is never checked out. |
 | `name` | Local coordinator atom, default Flock. Use the matching flock option on declarations. |
 | `interval` | Base reconciliation interval in milliseconds, default 250. Retries add jitter and connection failures back off. |
 | `query_timeout` | Milliseconds to wait for a session reply, default 1000. An ambiguous response discards the session. |
 | `balancer` | Placement module, default Flock.Balancer. |
 | `discovery` | Allowlist of peer node atoms, disabled by default. |
+
+### Session lifetime and SQL
+
+Budget one PostgreSQL connection per coordinator, plus one more when the discovery allowlist is nonempty. For example, three nodes with one coordinator each and discovery enabled use six connections in addition to application pools.
+
+The coordinator confirms the lock connection with a heartbeat before accepting work. Flock disables transparent reconnects and backend replacement because a fresh backend would own none of the previous locks. If either connection fails, Flock closes admission, stops its coordinated workers and retries with a new session unless draining.
+
+The session exposes specific operations. Postgrex binds advisory lock IDs as signed 64-bit integers and passes both arguments to `pg_notify` as parameters. For `LISTEN`, PostgreSQL expects an identifier. Flock accepts only the generated `flock_` prefix followed by 16 lowercase hexadecimal digits and delegates quoting to `Postgrex.Notifications`.
 
 ### Connect peers
 

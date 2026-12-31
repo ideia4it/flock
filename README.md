@@ -39,7 +39,7 @@ children = [
 Supervisor.start_link(children, strategy: :one_for_one)
 ```
 
-Use a unique namespace per application and environment. All participants must reach the same writable database. Use a direct connection or a session pool. Transaction pooling breaks ownership.
+Use a unique namespace per application and environment. All participants must reach the same writable database. Use a direct connection or a session pool. Transaction pooling breaks ownership. Budget one database connection per coordinator and a second connection when peer discovery is enabled.
 
 ## Start a worker on demand
 

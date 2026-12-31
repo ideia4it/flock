@@ -6,7 +6,7 @@ The following 24 journeys are acceptance criteria. The ExUnit suite covers selec
 | --- | --- |
 | test/cluster_test.exs | Two BEAM VMs discover each other, keep the original PID during a join, then start a fresh worker on the peer after drain. |
 | test/shutdown_test.exs | A lock remains held during termination. A child crashing during shutdown or just before drain cannot restart locally. |
-| test/flock_test.exs | Contention, termination of a live backend, ambiguous replies, reconnection, pool conflicts, coordinator replacement and placement. |
+| test/flock_test.exs | Contention, backend and listener loss, literal notification payloads, invalid channel rejection, ambiguous replies, reconnection, pool conflicts, coordinator replacement and placement. |
 
 Run `mix test --cover --slowest 5` with the database described in the README. The suite uses a suspended session process to simulate missing replies. It does not reproduce a network partition or a physical VM pause. Full three-node chaos, external effect deduplication and HTTP rollout tests remain separate lab work. See [Failures and performance](performance.md) for measurements.
 
@@ -14,7 +14,7 @@ The contract under evaluation is per-key supervision using session-level advisor
 
 ## Test lab
 
-Use three independent BEAM VMs (A, B and C), a disposable PostgreSQL server, a proxy that can inject faults per connection, and an external observer. Give the library a database user that can connect but cannot create objects. Use one dedicated Postgrex session per node, with no transaction pooler. Confine all fault injection to the lab.
+Use three independent BEAM VMs (A, B and C), a disposable PostgreSQL server, a proxy that can inject faults per connection, and an external observer. Give the library a database user that can connect but cannot create objects. Use one dedicated lock connection per coordinator and a separate listener when discovery is enabled. Avoid transaction pooling. Confine all fault injection to the lab.
 
 The observer collects events over a channel that does not depend on the lock session. Record the order of receipt, key, node, child PID, PostgreSQL backend PID, local connection generation, start, stop, reason and effect ID. Cross-check these against `pg_locks` and a test service that records every attempt and accepts idempotency keys. A single lock in the database does not prove that only one process is alive.
 
