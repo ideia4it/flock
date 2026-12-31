@@ -1,4 +1,5 @@
 defmodule Example.Counter do
+  @moduledoc "A minimal in-memory counter for the Flock supervision example."
   use GenServer
   def start_link(initial), do: GenServer.start_link(__MODULE__, initial)
   @impl true

@@ -17,8 +17,8 @@ defmodule Example do
       key = {:account, 42}
       {:ok, pid} = Pool.ensure_child(Example.Pool, {Example.Counter, 0}, key: key)
       {:ok, ^pid} = Pool.ensure_child(Example.Pool, {Example.Counter, 0}, key: key)
-      IO.inspect(GenServer.call(Flock.via(key), :increment), label: "Account")
-      IO.inspect(GenServer.call(Flock.via(:shared), :increment), label: "Shared")
+      IO.puts("Account: #{GenServer.call(Flock.via(key), :increment)}")
+      IO.puts("Shared: #{GenServer.call(Flock.via(:shared), :increment)}")
       :ok = Pool.terminate_child(Example.Pool, key)
       :ok = Flock.drain()
     after
