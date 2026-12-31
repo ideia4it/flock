@@ -3,9 +3,9 @@ defmodule FlockBench do
   alias Flock.DynamicSupervisor, as: Pool
 
   def run do
-    n = String.to_integer(System.get_env("KEYS", "200"))
+    key_count = String.to_integer(System.get_env("KEYS", "200"))
     concurrency = String.to_integer(System.get_env("CLIENTS", "16"))
-    true = n > 0 and concurrency > 0
+    true = key_count > 0 and concurrency > 0
 
     children = [
       {Flock, namespace: "bench-#{System.pid()}", connection: []},
@@ -23,44 +23,50 @@ defmodule FlockBench do
         pid
       end
 
-      measure("create", 1..n, concurrency, ensure)
-      hot = Flock.whereis(1)
-      measure("same key", 1..(10 * n), concurrency, fn _ -> ^hot = ensure.(1) end)
+      measure("create", 1..key_count, concurrency, ensure)
+      existing_worker = Flock.whereis(1)
 
-      measure("lookup", 1..(10 * n), concurrency, fn i ->
-        true = is_pid(Flock.whereis(1 + rem(i, n)))
+      measure("same key", 1..(10 * key_count), concurrency, fn _ ->
+        ^existing_worker = ensure.(1)
       end)
 
-      {us, :ok} = :timer.tc(fn -> Flock.drain() end)
-      IO.puts("drain #{n} children: #{us} us")
+      measure("lookup", 1..(10 * key_count), concurrency, fn iteration ->
+        true = is_pid(Flock.whereis(1 + rem(iteration, key_count)))
+      end)
+
+      {drain_microseconds, :ok} = :timer.tc(fn -> Flock.drain() end)
+      IO.puts("drain #{key_count} children: #{drain_microseconds} us")
     after
       Supervisor.stop(root)
     end
   end
 
-  defp timed(fun, key) do
+  defp timed(operation, key) do
     start = System.monotonic_time(:nanosecond)
-    fun.(key)
+    operation.(key)
     (System.monotonic_time(:nanosecond) - start) / 1000
   end
 
-  defp measure(label, keys, concurrency, fun) do
+  defp measure(label, keys, concurrency, operation) do
     {elapsed, times} =
       :timer.tc(fn ->
         keys
-        |> Task.async_stream(fn key -> timed(fun, key) end,
+        |> Task.async_stream(fn key -> timed(operation, key) end,
           max_concurrency: concurrency,
           timeout: 10_000
         )
-        |> Enum.map(fn {:ok, us} -> us end)
+        |> Enum.map(fn {:ok, microseconds} -> microseconds end)
       end)
 
     sorted = Enum.sort(times)
-    n = length(times)
-    metrics = for p <- [50, 95, 99, 100], do: "p#{p}=#{Enum.at(sorted, ceil(p * n / 100) - 1)}"
+    sample_count = length(times)
+
+    metrics =
+      for percentile <- [50, 95, 99, 100],
+          do: "p#{percentile}=#{Enum.at(sorted, ceil(percentile * sample_count / 100) - 1)}"
 
     IO.puts(
-      "#{label}: #{n} calls, #{round(n * 1_000_000 / elapsed)} calls/s, us #{Enum.join(metrics, " ")}"
+      "#{label}: #{sample_count} calls, #{round(sample_count * 1_000_000 / elapsed)} calls/s, us #{Enum.join(metrics, " ")}"
     )
   end
 end
