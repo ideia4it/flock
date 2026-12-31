@@ -10,10 +10,10 @@ defmodule Flock.Discovery do
   defp encode(peer), do: Base.url_encode64(Atom.to_string(peer))
 
   def listen(session, {channel, _}, timeout),
-    do: Session.query(session, "LISTEN " <> channel, timeout)
+    do: Session.listen(session, channel, timeout)
 
   def announce(session, {channel, _}, timeout) do
-    Session.query(session, "SELECT pg_notify('#{channel}', '#{encode(node())}')", timeout)
+    Session.notify(session, channel, encode(node()), timeout)
   end
 
   def peer({channel, peers}, channel, payload), do: Map.get(peers, payload)

@@ -82,12 +82,12 @@ defmodule FlockTest do
     assert_receive {:started, old}, 750
     ref = Process.monitor(old)
     session = :sys.get_state(Flock).session
-    {:ok, backend} = Flock.Session.query(session, "SELECT pg_backend_pid()", 500)
+    {:ok, backend} = Flock.Session.heartbeat(session, 500)
     {:ok, admin} = Postgrex.start_link(config())
 
     assert [[true]] =
              Postgrex.query!(admin, "SELECT pg_terminate_backend($1)", [
-               String.to_integer(backend)
+               backend
              ]).rows
 
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 750
@@ -149,18 +149,40 @@ defmodule FlockTest do
     assert nil == Flock.Discovery.peer(discovery, "another", hd(Map.keys(peers)))
     session = :sys.get_state(Flock).session
 
-    assert {:ok, _} =
-             Flock.Session.query(
-               session,
-               "SELECT pg_notify('#{channel}','#{hd(Map.keys(peers))}')",
-               500
-             )
+    coordinator = Process.whereis(Flock)
+    payload = hd(Map.keys(peers))
+    :erlang.trace(coordinator, true, [:receive])
+    assert {:ok, _} = Flock.Session.notify(session, channel, payload, 500)
+
+    assert_receive {:trace, ^coordinator, :receive,
+                    {:announcement, ^session, ^channel, ^payload}},
+                   500
+
+    :erlang.trace(coordinator, false, [:receive])
 
     assert eventually(fn -> :sys.get_state(Flock).connecting == %{} end)
     send(Flock, :tick)
     assert :ready = Flock.status()
     assert {:ok, _} = Flock.Discovery.announce(session, discovery, 500)
-    assert :error = Flock.Session.query(session, "SELECT 1,2", 500)
+  end
+
+  test "notification payloads are bound literally and LISTEN accepts only generated identifiers" do
+    {:ok, session} = Flock.Session.start_link(config())
+    {channel, _} = Flock.Discovery.new("quotes", [])
+    assert :error = Flock.Session.listen(session, channel <> "; SELECT 1", 500)
+    assert :ok = Flock.Session.listen(session, channel, 500)
+    payload = "O'Brien'); SELECT 1; --"
+    assert {:ok, _} = Flock.Session.notify(session, channel, payload, 500)
+    assert_receive {:announcement, ^session, ^channel, ^payload}, 500
+    GenServer.stop(session)
+  end
+
+  @tag capture_log: true
+  test "a rejected notification discards the session" do
+    session = :sys.get_state(Flock).session
+    monitor = Process.monitor(session)
+    assert :error = Flock.Session.notify(session, "flock_test", String.duplicate("a", 8000), 500)
+    assert_receive {:DOWN, ^monitor, :process, ^session, :shutdown}, 500
   end
 
   @tag capture_log: true
@@ -179,8 +201,20 @@ defmodule FlockTest do
     assert eventually(fn -> Flock.status() == :disconnected end)
   end
 
+  @tag options: [discovery: [:local], interval: 5000], capture_log: true
+  test "losing the discovery listener closes admission and stops the current worker" do
+    start_supervised!(Flock.singleton({Worker, self()}))
+    assert_receive {:started, worker}, 750
+    monitor = Process.monitor(worker)
+    session = :sys.get_state(Flock).session
+    {listener, _} = :sys.get_state(session).listener
+    Process.exit(listener, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 500
+    assert :disconnected = Flock.status()
+  end
+
   @tag options: [discovery: [:local], query_timeout: 0, interval: 5000]
-  test "an unconfirmed LISTEN does not open admission" do
+  test "a timed out handshake does not open admission" do
     assert :disconnected = Flock.status()
   end
 
