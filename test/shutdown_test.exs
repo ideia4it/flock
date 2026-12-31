@@ -1,26 +1,7 @@
 defmodule Flock.ShutdownTest do
   use ExUnit.Case
   import FlockLab
-
-  defmodule Barrier do
-    use GenServer
-    def start_link(parent), do: GenServer.start_link(__MODULE__, parent)
-    @impl true
-    def init(parent) do
-      Process.flag(:trap_exit, true)
-      send(parent, {:init, self()})
-      {:ok, parent}
-    end
-
-    @impl true
-    def terminate(_, parent) do
-      send(parent, {:stopping, self()})
-
-      receive do
-        :finish -> :ok
-      end
-    end
-  end
+  alias FlockLab.Barrier
 
   test "shutdown holds the lock through terminate even if the worker crashes" do
     start_supervised!({Flock, connection: config(), namespace: "shutdown", interval: 25})

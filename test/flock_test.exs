@@ -1,21 +1,10 @@
 defmodule FlockTest do
   use ExUnit.Case
 
-  defmodule Worker do
-    use GenServer
-    def start_link(parent), do: GenServer.start_link(__MODULE__, parent)
-
-    def init(parent) do
-      send(parent, {:started, self()})
-      {:ok, parent}
-    end
-
-    def handle_info(:ping, s), do: {:noreply, s}
-    def handle_call(:ping, _, s), do: {:reply, :pong, s}
-  end
-
   import FlockLab
   alias Flock.DynamicSupervisor, as: PoolAPI
+  alias FlockLab.PreferRemote
+  alias FlockLab.Worker
 
   setup context do
     opts =
@@ -225,12 +214,6 @@ defmodule FlockTest do
     {:ok, pid} = Agent.start(fn -> nil end)
     :pg.join(Flock.Groups, {"test", :pool, Pool}, pid)
     assert {:error, :unavailable} = PoolAPI.terminate_child(Pool, :missing)
-  end
-
-  defmodule PreferRemote do
-    @behaviour Flock.Balancer
-    @impl true
-    def choose_node(_, _), do: :other
   end
 
   @tag opts: [balancer: PreferRemote]
