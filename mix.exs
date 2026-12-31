@@ -26,7 +26,7 @@ defmodule Flock.MixProject do
       ],
       package: [
         files:
-          ~w(lib mix.exs .formatter.exs README.md LICENSE assets/flock.png docs/*.md examples bench),
+          ~w(lib mix.exs .formatter.exs README.md LICENSE assets/flock.png assets/flock.svg docs/*.md examples bench),
         licenses: ["MIT"],
         links: %{"GitHub" => "https://github.com/ideia4it/flock"}
       ],
