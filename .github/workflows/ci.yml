@@ -30,3 +30,9 @@ jobs:
       - run: mix test --cover --warnings-as-errors
       - run: mix docs --warnings-as-errors
       - run: mix hex.build
+      - run: mix run examples/counter.exs
+        env:
+          PGUSER: postgres
+          PGHOST: 127.0.0.1
+          PGDATABASE: postgres
+          PGPASSWORD: postgres

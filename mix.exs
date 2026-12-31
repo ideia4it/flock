@@ -9,7 +9,25 @@ defmodule Flock.MixProject do
       test_coverage: [summary: [threshold: 100]],
       description: "Distributed OTP process supervision with PostgreSQL advisory locks",
       source_url: "https://github.com/ideia4it/flock",
-      package: [licenses: ["MIT"], links: %{"GitHub" => "https://github.com/ideia4it/flock"}],
+      docs: [
+        main: "readme",
+        logo: "assets/flock.png",
+        assets: %{"assets" => "assets"},
+        extras: [
+          "README.md",
+          "docs/use-cases.md",
+          "docs/architecture.md",
+          "docs/test-journeys.md",
+          "docs/performance.md"
+        ],
+        before_closing_body_tag: &mermaid/1
+      ],
+      package: [
+        files:
+          ~w(lib mix.exs .formatter.exs README.md LICENSE assets/flock.png docs/*.md examples bench),
+        licenses: ["MIT"],
+        links: %{"GitHub" => "https://github.com/ideia4it/flock"}
+      ],
       deps: [
         {:postgrex, "~> 0.21"},
         {:telemetry, "~> 1.3"},
@@ -18,6 +36,29 @@ defmodule Flock.MixProject do
       ]
     ]
   end
+
+  defp mermaid(:html) do
+    """
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.12.2/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({startOnLoad: false, securityLevel: "strict"});
+      function render() {
+        const blocks = document.querySelectorAll("pre code.mermaid, pre code.language-mermaid");
+        for (const code of blocks) {
+          const diagram = document.createElement("div");
+          diagram.className = "mermaid";
+          diagram.textContent = code.textContent;
+          code.parentElement.replaceWith(diagram);
+        }
+        mermaid.run({querySelector: ".mermaid"});
+      }
+      window.addEventListener("exdoc:loaded", render);
+      render();
+    </script>
+    """
+  end
+
+  defp mermaid(_), do: ""
 
   def application, do: [mod: {Flock.Application, []}, extra_applications: [:logger, :crypto]]
 end
