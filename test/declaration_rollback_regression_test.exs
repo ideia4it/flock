@@ -1,6 +1,7 @@
 defmodule Flock.DeclarationRollbackRegressionTest do
   use ExUnit.Case, async: true
 
+  import FlockLab
   alias Flock.DynamicSupervisor, as: Pool
   alias Flock.Session
   alias FlockLab.Worker
@@ -43,8 +44,7 @@ defmodule Flock.DeclarationRollbackRegressionTest do
 
         assert_receive {:trace, ^other, :receive, {:"$gen_call", _, {:add, ^key, _}}}, 500
         assert_receive {:started, worker}, 500
-        assert :ready = Flock.status(@primary)
-        assert Flock.whereis(key, @primary) == worker
+        assert eventually(fn -> Flock.whereis(key, @primary) == worker end)
 
         # Model a membership change while the first broadcast is in flight.
         # The first caller retains its target snapshot; the second sees only local.
@@ -57,6 +57,8 @@ defmodule Flock.DeclarationRollbackRegressionTest do
       end
 
     assert {:error, :conflict} = Task.await(request, 500)
+    # The pool has handled the rollback once it answers.
+    assert Map.has_key?(:sys.get_state(local).specs, key)
     assert :ready = Flock.status(@primary)
     assert Flock.whereis(key, @primary) == worker
     assert :pong = GenServer.call(worker, :ping)

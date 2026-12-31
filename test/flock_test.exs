@@ -124,6 +124,8 @@ defmodule FlockTest do
     start_supervised!(Flock.singleton({Worker, self()}))
     assert :disconnected = Flock.status()
     assert Flock.members() == []
+    assert :ok = Flock.drain()
+    assert :draining = Flock.status()
     refute_received {:started, _}
   end
 
@@ -137,7 +139,7 @@ defmodule FlockTest do
     assert_receive {:started, _}, 750
     start_supervised!(Flock.singleton(%{id: :ignored, start: {__MODULE__, :ignore, []}}))
     assert nil == Flock.whereis(:ignored)
-    assert map_size(:sys.get_state(Flock).active) == 1
+    assert eventually(fn -> map_size(:sys.get_state(Flock).active) == 1 end)
   end
 
   def ignore, do: :ignore

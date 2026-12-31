@@ -33,6 +33,24 @@ defmodule Flock.GroupsTest do
     refute_received {:started, _}
   end
 
+  test "a pending transfer keeps its reservation" do
+    start_supervised!(
+      Flock.singleton(%{id: :never, start: {Function, :identity, [:ignore]}},
+        key: :moving,
+        handoff: true
+      )
+    )
+
+    lock_id = Flock.Session.id(FlockLab, :moving)
+    assert eventually(fn -> not Map.has_key?(:sys.get_state(Flock).active, lock_id) end)
+    assert :ok = GenServer.call(Flock, {:stage, lock_id, make_ref(), :snapshot})
+    group = {FlockLab, :receiving, lock_id}
+    scope = Process.whereis(Flock.Groups)
+    Process.exit(scope, :kill)
+    assert eventually(fn -> Process.whereis(Flock.Groups) not in [nil, scope] end)
+    assert eventually(fn -> :pg.get_members(Flock.Groups, group) == [Process.whereis(Flock)] end)
+  end
+
   test "a missing scope hides workers but neither stops them nor crashes callers", context do
     %{supervisor: supervisor, worker: worker} = context
     coordinator = Process.whereis(Flock)

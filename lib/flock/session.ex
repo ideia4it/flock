@@ -20,7 +20,11 @@ defmodule Flock.Session do
     do: call(session, {:try_lock, lock_id}, timeout)
 
   def unlock(session, lock_id, timeout) when is_integer(lock_id),
-    do: call(session, {:unlock, lock_id}, timeout)
+    do: unlock_all(session, [lock_id], timeout)
+
+  # Succeeds only if this backend held every lock.
+  def unlock_all(session, lock_ids, timeout) when is_list(lock_ids),
+    do: call(session, {:unlock, lock_ids}, timeout)
 
   def listen(session, channel, timeout) do
     if Regex.match?(~r/\Aflock_[0-9a-f]{16}\z/, channel),
@@ -84,7 +88,12 @@ defmodule Flock.Session do
 
   defp sql(:heartbeat), do: {"SELECT pg_backend_pid()", []}
   defp sql({:try_lock, lock_id}), do: {"SELECT pg_try_advisory_lock($1::bigint)", [lock_id]}
-  defp sql({:unlock, lock_id}), do: {"SELECT pg_advisory_unlock($1::bigint)", [lock_id]}
+
+  defp sql({:unlock, lock_ids}),
+    do:
+      {"SELECT bool_and(pg_advisory_unlock(lock_id)) FROM unnest($1::bigint[]) AS lock_id",
+       [lock_ids]}
+
   defp sql({:notify, channel, payload}), do: {"SELECT pg_notify($1, $2)", [channel, payload]}
 
   @impl true

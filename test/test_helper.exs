@@ -1,6 +1,7 @@
 ExUnit.start(timeout: 2_000)
 
-for file <- ~w(flock_lab worker prefer_remote barrier resumable memory_store unreliable) do
+for file <-
+      ~w(flock_lab worker prefer_remote barrier resumable memory_store unreliable gate stalled_store) do
   Code.require_file("support/#{file}.exs", __DIR__)
 end
 

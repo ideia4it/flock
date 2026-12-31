@@ -1,6 +1,7 @@
 defmodule Flock.CommittedHandoffRegressionTest do
   use ExUnit.Case, async: true
 
+  import FlockLab
   alias Flock.Handoff.Context
   alias Flock.Session
   alias FlockLab.Resumable
@@ -38,11 +39,11 @@ defmodule Flock.CommittedHandoffRegressionTest do
     send(@receiver, {:commit, lock_id, token})
     assert :ready = Flock.status(@receiver)
     assert_receive {:restore, rejected, %Context{reason: :manual}, :invalid}, 500
-    refute Process.alive?(rejected)
+    assert eventually(fn -> not Process.alive?(rejected) end)
     assert Flock.whereis(key, @receiver) == nil
 
     # The rejected restore released the real database lock.
-    assert {:ok, true} = Session.try_lock(probe, lock_id, 500)
+    assert eventually(fn -> Session.try_lock(probe, lock_id, 500) == {:ok, true} end)
     assert {:ok, true} = Session.unlock(probe, lock_id, 500)
 
     # Deliver the original offer's expiry and advance one reconciliation round.
@@ -51,13 +52,21 @@ defmodule Flock.CommittedHandoffRegressionTest do
     send(@standby, :tick)
     assert :ready = Flock.status(@standby)
 
-    recovered = Flock.whereis(key, @standby)
+    recovered = eventually_whereis(key, @standby)
     receiving = :pg.get_members(Flock.Groups, {namespace, :receiving, lock_id})
 
     assert is_pid(recovered),
            "no recovery despite a free lock and a valid checkpoint; receiving=#{inspect(receiving)}"
 
     assert GenServer.call(recovered, :read) == 42
+  end
+
+  # Returns nil instead of raising so that the assertion can explain the failure.
+  defp eventually_whereis(key, server) do
+    eventually(fn -> is_pid(Flock.whereis(key, server)) end)
+    Flock.whereis(key, server)
+  rescue
+    RuntimeError -> nil
   end
 
   @impl Flock.Checkpoint

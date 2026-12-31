@@ -1,6 +1,7 @@
 defmodule Flock.NamespaceRegressionTest do
   use ExUnit.Case, async: true
 
+  import FlockLab
   alias FlockLab.Worker
 
   @server Flock.NamespaceRegressionTest.Server
@@ -19,8 +20,7 @@ defmodule Flock.NamespaceRegressionTest do
     assert :ready = Flock.status(@server)
     start_supervised!(Flock.singleton({Worker, self()}, flock: @server, key: :worker))
     assert_receive {:started, worker}, 500
-    assert :ready = Flock.status(@server)
-    assert Flock.whereis(:worker, @server) == worker
+    assert eventually(fn -> Flock.whereis(:worker, @server) == worker end)
     coordinator = Process.whereis(@server)
 
     conflicting = Keyword.put(options, :namespace, {__MODULE__, :other})

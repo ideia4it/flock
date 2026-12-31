@@ -126,6 +126,32 @@ defmodule Flock.ClusterTest do
     end
   end
 
+  test "active placement waits until every local worker has settled", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "settling", connection: config(), interval: 25, rebalance: :active]
+    start_supervised!({Flock, options})
+    start_supervised!(grouped(:video, 10))
+    start_supervised!(grouped(:images, 5))
+    keys = [:video, :images]
+    assert eventually(fn -> owners(keys) == [node(), node()] end)
+    start_supervised!(Flock.singleton({FlockLab.Gate, {self(), nil}}, key: :slow))
+    assert_receive {:initializing, gate}, 500
+    start_remote(peer, [{Flock, options}, grouped(:video, 10), grouped(:images, 5)])
+    assert eventually(fn -> length(Flock.members()) == 2 end)
+
+    for _ <- 1..3 do
+      send(Flock, :tick)
+      assert :ready = Flock.status()
+      assert owners(keys) == [node(), node()]
+    end
+
+    send(gate, :open)
+    assert eventually(fn -> Enum.sort(owners(keys)) == Enum.sort([node(), remote]) end)
+  end
+
   test "concurrent requests share the group across nodes and recover on peer shutdown", %{
     peer: peer,
     remote: remote
@@ -220,6 +246,48 @@ defmodule Flock.ClusterTest do
     after
       :sys.resume(coordinator)
     end
+  end
+
+  test "removing a worker interrupts its handoff and answers the caller", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "interrupted", connection: config(), interval: 30]
+
+    child =
+      Flock.singleton({FlockLab.Resumable, self()},
+        key: :video,
+        handoff: true,
+        handoff_timeout: 300
+      )
+
+    start_supervised!({Flock, options})
+    start_supervised!(child)
+    assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
+    owner = Flock.whereis(:video)
+    start_remote(peer, [{Flock, options}, child])
+    coordinator = :peer.call(peer, Process, :whereis, [Flock])
+    assert eventually(fn -> coordinator in Flock.members() end)
+    :ok = :sys.suspend(coordinator)
+
+    try do
+      request = Task.async(fn -> Flock.handoff(:video, remote) end)
+      assert_receive {:snapshot, ^owner, %{reason: :manual}}, 300
+      assert {:error, :unavailable} = Flock.handoff(:video, remote)
+      monitor = Process.monitor(owner)
+      :ok = stop_supervised(child.id)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :shutdown}, 150
+      assert {:error, :unavailable} = Task.await(request, 800)
+    after
+      :sys.resume(coordinator)
+    end
+
+    # The withdrawn node takes no further part. The peer starts from scratch.
+    assert eventually(fn ->
+             pid = Flock.whereis(:video)
+             is_pid(pid) and node(pid) == remote
+           end)
   end
 
   test "active rebalancing waits for a safe snapshot and restores the selected key", %{

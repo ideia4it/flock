@@ -1,9 +1,11 @@
 defmodule Flock.GroupRestartRegressionTest do
   use ExUnit.Case, async: true
+  import FlockLab
 
   @moduletag capture_log: true
 
-  setup do
+  # Booting a VM must not count against the time limit of the test.
+  setup_all do
     options = %{
       name: :peer.random_name(),
       host: ~c"127.0.0.1",
@@ -34,8 +36,7 @@ defmodule Flock.GroupRestartRegressionTest do
     assert {:ok, _} = :peer.call(peer, FlockLab.Peer, :start, [children])
     assert_receive {:started, worker}, 500
     coordinator = :peer.call(peer, Process, :whereis, [Flock])
-    assert :ready = Flock.status(coordinator)
-    assert ^worker = :peer.call(peer, Flock, :whereis, [:worker])
+    assert eventually(fn -> :peer.call(peer, Flock, :whereis, [:worker]) == worker end)
     assert :pong = GenServer.call(worker, :ping)
 
     # Restart the real scope only in this disposable VM, not the shared test VM.

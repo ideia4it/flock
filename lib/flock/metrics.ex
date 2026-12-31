@@ -51,24 +51,19 @@ defmodule Flock.Metrics do
 
   @doc false
   def row(state, status) do
-    workers = Enum.map(state.active, fn {lock_id, _} -> Map.fetch!(state.wanted, lock_id) end)
+    workers = running(state)
 
     counts(state)
     |> Map.merge(%{
       node: node(),
       status: status,
-      weight: Enum.reduce(workers, 0, fn entry, total -> total + entry.placement.weight end),
+      weight: weight(workers),
       modules: Enum.frequencies_by(workers, &elem(&1.spec.start, 0))
     })
   end
 
   @doc false
   def sample(state, status) do
-    weight =
-      Enum.reduce(state.active, 0, fn {lock_id, _}, total ->
-        total + state.wanted[lock_id].placement.weight
-      end)
-
     nodes =
       Groups.members({state.namespace, :metrics})
       |> Enum.map(&node/1)
@@ -79,13 +74,19 @@ defmodule Flock.Metrics do
       state,
       [:coordinator, :sample],
       %{status: status},
-      Map.merge(counts(state), %{weight: weight, nodes: nodes})
+      Map.merge(counts(state), %{weight: weight(running(state)), nodes: nodes})
     )
   end
 
+  # A lock without a started worker is not load yet.
+  defp running(state),
+    do: for({_, %{pid: pid, entry: entry}} when is_pid(pid) <- state.active, do: entry)
+
+  defp weight(entries), do: Enum.sum_by(entries, & &1.placement.weight)
+
   defp counts(state),
     do: %{
-      workers: map_size(state.active),
+      workers: length(running(state)),
       declared: map_size(state.wanted),
       incoming: map_size(state.incoming)
     }

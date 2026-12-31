@@ -5,6 +5,9 @@ The following 24 journeys are acceptance criteria. The ExUnit suite covers selec
 | Automated checks | What they exercise |
 | --- | --- |
 | test/cluster_test.exs | Two BEAM VMs discover each other, keep the original PID during a join, then start a fresh worker on the peer after drain. |
+| test/runner_test.exs | A callback blocked in init, terminate or checkpoint storage delays neither revocation nor other keys. An uncertain session keeps its locks until the last worker stops. Killed runners and coordinators leave no worker behind. |
+| test/groups_test.exs | The process-group scope crashes or disappears while workers run. They keep their PIDs and become visible again. |
+| test/*_regression_test.exs | Five failure scenarios reported against 0.1.0 in [issue 7](https://github.com/ideia4it/flock/issues/7). |
 | test/shutdown_test.exs | A lock remains held during termination. A child crashing during shutdown or just before drain cannot restart locally. |
 | test/flock_test.exs | Contention, backend and listener loss, literal notification payloads, invalid channel rejection, ambiguous replies, reconnection, pool conflicts, coordinator replacement and placement. |
 

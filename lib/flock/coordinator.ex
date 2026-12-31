@@ -1,7 +1,10 @@
 defmodule Flock.Coordinator do
   @moduledoc false
+  # Decides who may run: owns the session, its locks and admission. Application
+  # code runs in a `Flock.Runner` per worker, so a blocked callback can never
+  # delay the reaction to a lost session.
   use GenServer, shutdown: :infinity
-  alias Flock.{Discovery, Groups, Handoff, Metrics, Placement, Session, Transfer}
+  alias Flock.{Discovery, Groups, Metrics, Placement, Runner, Session}
 
   def start_link({options, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
@@ -36,6 +39,11 @@ defmodule Flock.Coordinator do
       drain_latch: drain_latch,
       worker_supervisor: worker_supervisor,
       session: nil,
+      # A revoked session accepts no work and stays open until its workers stop.
+      revoked: false,
+      draining: [],
+      # Locks of drained workers that await the next shared release.
+      released: [],
       connection_options: Keyword.put_new(connection_options, :connect_timeout, 1000),
       discovery:
         Discovery.new(Keyword.fetch!(options, :namespace), Keyword.get(options, :discovery, [])),
@@ -64,21 +72,23 @@ defmodule Flock.Coordinator do
   def handle_call(:namespace, _, state), do: {:reply, state.namespace, state}
   def handle_call(:status, _, state), do: {:reply, status(state), state}
 
-  def handle_call(:drain, _, state) do
+  def handle_call(:drain, from, state) do
+    first? = status(state) != :draining
     :atomics.put(state.drain_latch, 1, 1)
-
-    state =
-      Enum.reduce(Map.keys(state.active), state, fn lock_id, current ->
-        {_, updated} = migrate(current, lock_id, :drain, nil)
-        updated
-      end)
-
-    {:reply, :ok, disconnect(state)}
+    state = %{state | draining: [from | state.draining]}
+    {:noreply, settle(if first?, do: begin_drain(state), else: state)}
   end
 
-  def handle_call({:handoff, key, destination}, _, state) do
-    {result, state} = migrate(state, Session.id(state.namespace, key), :manual, destination)
-    {:reply, result, state}
+  def handle_call({:handoff, key, destination}, from, state) do
+    lock_id = Session.id(state.namespace, key)
+
+    case state.active[lock_id] do
+      %{moving: nil, stopping: false, entry: %{handoff: %{enabled: true}}} ->
+        {:noreply, move(state, lock_id, :manual, destination, from)}
+
+      _ ->
+        {:reply, {:error, :unavailable}, state}
+    end
   end
 
   def handle_call({:stage, lock_id, token, snapshot}, _, state) do
@@ -118,14 +128,21 @@ defmodule Flock.Coordinator do
     end
   end
 
-  def handle_call({:remove, owner, key}, _, state) do
+  # The reply waits for the worker and its lock, without holding up other keys.
+  def handle_call({:remove, owner, key}, from, state) do
     lock_id = Session.id(state.namespace, key)
 
     case state.wanted[lock_id] do
-      %{owner: ^owner, key: ^key} -> {:reply, :ok, remove(state, lock_id)}
+      %{owner: ^owner, key: ^key} -> await_removal(withdraw(state, lock_id), lock_id, from)
       _ -> {:reply, :ok, state}
     end
   end
+
+  defp await_removal(%{active: active} = state, lock_id, from)
+       when is_map_key(active, lock_id),
+       do: {:noreply, update_in(state.active[lock_id].removers, &[from | &1])}
+
+  defp await_removal(state, _, _), do: {:reply, :ok, state}
 
   @impl true
   def handle_continue({:claim, lock_id}, state) do
@@ -140,7 +157,7 @@ defmodule Flock.Coordinator do
   defp status(state) do
     cond do
       :atomics.get(state.drain_latch, 1) == 1 -> :draining
-      is_nil(state.session) -> :disconnected
+      is_nil(state.session) or state.revoked -> :disconnected
       true -> :ready
     end
   end
@@ -159,8 +176,9 @@ defmodule Flock.Coordinator do
     for {lock_id, _} <- state.incoming,
         do: Groups.join({state.namespace, :receiving, lock_id}, self())
 
-    for {_, worker} <- state.active,
-        do: Groups.join({state.namespace, :worker, worker.key}, worker.pid)
+    for {_, %{pid: pid, entry: entry}} <- state.active,
+        is_pid(pid),
+        do: Groups.join({state.namespace, :worker, entry.key}, pid)
 
     %{state | groups: groups}
   end
@@ -187,37 +205,42 @@ defmodule Flock.Coordinator do
     end
   end
 
-  def handle_info({:checkpoint, lock_id, pid}, state) do
-    if match?(%{pid: ^pid}, state.active[lock_id]) do
-      entry = state.wanted[lock_id]
+  def handle_info({:started, lock_id, runner, pid}, state) do
+    case state.active[lock_id] do
+      %{runner: ^runner, stopping: false} = worker ->
+        Groups.join({state.namespace, :worker, worker.entry.key}, pid)
+        Metrics.emit(state, [:child, :start], %{key: worker.entry.key, pid: pid})
+        {:noreply, put_in(clear_snapshot(state, lock_id).active[lock_id].pid, pid)}
 
-      checkpoint(state, pid, entry)
-      schedule_checkpoint(entry, lock_id, pid)
+      # Never publish a worker that is already being stopped.
+      _ ->
+        {:noreply, state}
     end
+  end
 
-    {:noreply, state}
+  def handle_info({:kept, lock_id, runner, result}, state) do
+    case state.active[lock_id] do
+      %{runner: ^runner, moving: {_, from}} ->
+        if from, do: GenServer.reply(from, result)
+        {:noreply, put_in(state.active[lock_id].moving, nil)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(:release, %{released: lock_ids} = state) do
+    state = %{state | released: []}
+    {:noreply, if(lock_ids == [], do: state, else: unlock(state, lock_ids))}
   end
 
   # The timer retries on its own. A round that finds the scope back need not wait.
   def handle_info(:tick, state) do
     state = if is_nil(state.groups) && Process.whereis(Groups), do: regroup(state), else: state
 
-    state =
-      case status(state) do
-        :draining ->
-          state
+    state = check_session(state)
 
-        :disconnected ->
-          connect(state)
-
-        :ready ->
-          case heartbeat(state) do
-            {:ok, _} -> state
-            _ -> disconnect(state)
-          end
-      end
-
-    if status(state) == :draining do
+    if status(state) == :draining and is_nil(state.session) do
       {:noreply, state}
     else
       state = if status(state) == :ready, do: reconcile(state), else: state
@@ -242,7 +265,7 @@ defmodule Flock.Coordinator do
   end
 
   def handle_info({:EXIT, session, _}, %{session: session} = state),
-    do: {:noreply, disconnect(state)}
+    do: {:noreply, revoke(state)}
 
   def handle_info(
         {:EXIT, worker_supervisor, reason},
@@ -254,6 +277,11 @@ defmodule Flock.Coordinator do
     do: {:noreply, regroup(%{state | groups: nil})}
 
   def handle_info(:regroup, %{groups: nil} = state), do: {:noreply, regroup(state)}
+
+  def handle_info({{:runner_down, lock_id}, ref, _, _, reason}, state) do
+    %{ref: ^ref} = worker = Map.fetch!(state.active, lock_id)
+    {:noreply, finish(state, lock_id, worker, outcome(worker, reason))}
+  end
 
   def handle_info({:DOWN, ref, :process, pid, _}, state) do
     cond do
@@ -269,7 +297,7 @@ defmodule Flock.Coordinator do
         {:noreply, withdraw_owner(state, pid)}
 
       true ->
-        child_down(state, ref)
+        {:noreply, state}
     end
   end
 
@@ -278,20 +306,58 @@ defmodule Flock.Coordinator do
   defp withdraw_owner(state, pid) do
     state =
       Enum.reduce(state.wanted, state, fn {lock_id, entry}, current_state ->
-        if entry.owner == pid, do: remove(current_state, lock_id), else: current_state
+        if entry.owner == pid, do: withdraw(current_state, lock_id), else: current_state
       end)
 
     %{state | owners: Map.delete(state.owners, pid)}
   end
 
-  defp child_down(state, ref) do
-    case Enum.find(state.active, fn {_, worker} -> worker.ref == ref end) do
-      nil ->
-        {:noreply, state}
+  defp outcome(_, {:shutdown, outcome}), do: outcome
 
-      {lock_id, _} ->
-        Metrics.emit(state, [:child, :stop], %{reason: :exit})
-        {:noreply, release(%{state | active: Map.delete(state.active, lock_id)}, lock_id)}
+  # A runner that died without reporting may leave its worker behind. Make sure
+  # it is gone before anyone else can take the lock.
+  defp outcome(worker, _) do
+    Runner.abort([worker.runner])
+    :exited
+  end
+
+  # Every worker ends here, after its process is gone.
+  defp finish(state, lock_id, worker, outcome) do
+    if worker.pid, do: Groups.leave({state.namespace, :worker, worker.entry.key}, worker.pid)
+    report(state, worker, outcome)
+    state = %{state | active: Map.delete(state.active, lock_id)}
+
+    # Retrying a rejected snapshot would fail again. Fall back to the checkpoint.
+    state = if outcome == :restore, do: clear_snapshot(state, lock_id), else: state
+    state = release(state, lock_id, worker, outcome)
+
+    # The destination claims on this message, so our lock must be gone first.
+    with {:moved, target, token} <- outcome, do: send(target, {:commit, lock_id, token})
+    Enum.each(worker.removers, &GenServer.reply(&1, :ok))
+    with {_, from} when not is_nil(from) <- worker.moving, do: reply_move(from, outcome)
+    settle(state)
+  end
+
+  defp report(state, %{pid: nil}, outcome) when outcome in [:startup, :exited],
+    do: Metrics.emit(state, [:child, :failure], %{reason: :startup})
+
+  defp report(_, %{pid: nil}, _), do: :ok
+  defp report(state, _, :exited), do: Metrics.emit(state, [:child, :stop], %{reason: :exit})
+  defp report(state, _, _), do: Metrics.emit(state, [:child, :stop], %{reason: :shutdown})
+
+  defp reply_move(from, {:moved, _, _}), do: GenServer.reply(from, :ok)
+  defp reply_move(from, _), do: GenServer.reply(from, {:error, :unavailable})
+
+  defp check_session(%{revoked: true} = state), do: state
+
+  defp check_session(%{session: nil} = state),
+    do: if(status(state) == :draining, do: state, else: connect(state))
+
+  # A drain can take long, so its session still needs a heartbeat.
+  defp check_session(state) do
+    case heartbeat(state) do
+      {:ok, _} -> state
+      _ -> revoke(state)
     end
   end
 
@@ -327,55 +393,94 @@ defmodule Flock.Coordinator do
   defp listen(_session, %{discovery: {_, peers}}) when map_size(peers) == 0, do: :ok
   defp listen(session, state), do: Discovery.listen(session, state.discovery, state.timeout)
 
-  defp disconnect(%{session: nil} = state), do: state
+  defp revoke(%{revoked: true} = state), do: state
 
-  defp disconnect(state) do
+  # The locks are gone or uncertain. Stop every worker at once, without waiting
+  # for any of them. A worker that has not started yet cannot answer and was never
+  # visible, so it is killed.
+  defp revoke(state) do
+    state = close_admission(%{state | revoked: true})
+    {starting, running} = Enum.split_with(state.active, fn {_, worker} -> is_nil(worker.pid) end)
+    state = Enum.reduce(running, state, fn {lock_id, _}, current -> stop(current, lock_id) end)
+    Runner.abort(Enum.map(starting, fn {_, worker} -> worker.runner end))
+
+    starting
+    |> Enum.reduce(state, fn {lock_id, worker}, current ->
+      Process.demonitor(worker.ref, [:flush])
+      finish(current, lock_id, worker, :aborted)
+    end)
+    |> settle()
+  end
+
+  defp begin_drain(state) do
+    state = close_admission(state)
+
+    Enum.reduce(state.active, state, fn
+      {lock_id, %{stopping: false, entry: %{handoff: %{enabled: true}}} = worker}, current ->
+        {_, from} = worker.moving || {nil, nil}
+        put_in(move(current, lock_id, :drain, nil, from).active[lock_id].stopping, true)
+
+      {lock_id, _}, current ->
+        stop(current, lock_id)
+    end)
+  end
+
+  defp close_admission(%{session: nil} = state), do: state
+
+  defp close_admission(state) do
     Groups.leave({state.namespace, :ready}, self())
-    Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
-    Process.exit(state.session, :shutdown)
-    state = Enum.reduce(Map.keys(state.incoming), state, &clear_snapshot(&2, &1))
-    state = %{state | active: %{}, session: nil}
     Metrics.emit(state, [:session, :change], %{status: status(state)})
+    Enum.reduce(Map.keys(state.incoming), state, &clear_snapshot(&2, &1))
+  end
+
+  # The session outlives its workers. Closing it earlier would hand their locks to
+  # another node while they are still shutting down.
+  defp settle(%{active: active} = state) when map_size(active) > 0, do: state
+
+  defp settle(state),
+    do: if(state.revoked or status(state) == :draining, do: close(state), else: state)
+
+  defp close(state) do
+    if state.session, do: Process.exit(state.session, :shutdown)
+    Enum.each(state.draining, &GenServer.reply(&1, :ok))
+    state = %{state | session: nil, revoked: false, draining: [], released: []}
     Metrics.sample(state, status(state))
     state
   end
 
   defp reconcile(state) do
     {targets, move} = Placement.plan(state)
-
-    state =
-      case move do
-        {lock_id, destination} -> elem(migrate(state, lock_id, :rebalance, destination), 1)
-        nil -> state
-      end
-
+    state = rebalance(state, move)
     Enum.reduce(Map.keys(targets), state, &claim(&2, &1, targets))
   end
 
-  defp migrate(state, lock_id, reason, destination) do
-    case {state.active[lock_id], state.wanted[lock_id]} do
-      {%{pid: pid}, %{handoff: %{enabled: true}} = entry} ->
-        result =
-          Metrics.timed(state, [:handoff, :transfer], %{reason: reason}, fn ->
-            Transfer.prepare(state.namespace, lock_id, pid, entry, reason, destination)
-          end)
+  defp rebalance(state, {lock_id, destination}) do
+    settled? = Enum.all?(state.active, fn {_, worker} -> settled?(worker) end)
 
-        case result do
-          {:ok, target, token} ->
-            state = relinquish(state, lock_id)
-            send(target, {:commit, lock_id, token})
-            {:ok, state}
+    case state.active[lock_id] do
+      %{entry: %{handoff: %{enabled: true}}} when settled? ->
+        move(state, lock_id, :rebalance, destination, nil)
 
-          error ->
-            {error, state}
-        end
-
-      {%{}, _} when reason == :rebalance ->
-        {:ok, relinquish(state, lock_id)}
+      %{} when settled? ->
+        stop(state, lock_id)
 
       _ ->
-        {{:error, :unavailable}, state}
+        state
     end
+  end
+
+  defp rebalance(state, nil), do: state
+
+  defp settled?(worker), do: is_pid(worker.pid) and is_nil(worker.moving) and not worker.stopping
+
+  defp move(state, lock_id, reason, destination, from) do
+    Runner.move(state.active[lock_id].runner, reason, destination)
+    put_in(state.active[lock_id].moving, {reason, from})
+  end
+
+  defp stop(state, lock_id) do
+    Runner.stop(state.active[lock_id].runner)
+    put_in(state.active[lock_id].stopping, true)
   end
 
   defp clear_snapshot(state, lock_id) do
@@ -421,111 +526,86 @@ defmodule Flock.Coordinator do
       end)
 
     case result do
-      {:ok, true} -> start_child(state, lock_id, entry)
+      {:ok, true} -> start_runner(state, lock_id, entry)
       {:ok, false} -> clear_snapshot(state, lock_id)
-      _ -> disconnect(state)
+      _ -> revoke(state)
     end
   end
 
-  defp start_child(state, lock_id, entry) do
-    snapshot =
-      case state.incoming[lock_id] do
-        %{snapshot: snapshot} -> {:ok, snapshot}
-        nil -> Handoff.load(state.namespace, entry)
-      end
+  defp start_runner(state, lock_id, entry) do
+    offer = state.incoming[lock_id]
 
-    spec = Map.put(entry.spec, :restart, :temporary)
+    {:ok, runner} =
+      Runner.start(state.worker_supervisor, %{
+        coordinator: self(),
+        namespace: state.namespace,
+        lock_id: lock_id,
+        entry: entry,
+        snapshot: offer && offer.snapshot
+      })
 
-    with true <- snapshot == :not_found or match?({:ok, _}, snapshot),
-         result when elem(result, 0) == :ok <-
-           DynamicSupervisor.start_child(state.worker_supervisor, spec) do
-      pid = elem(result, 1)
-
-      if snapshot == :not_found or restore(state, pid, entry, elem(snapshot, 1)) == :ok do
-        schedule_checkpoint(entry, lock_id, pid)
-        register(clear_snapshot(state, lock_id), lock_id, pid, entry.key)
-      else
-        # Retrying the same snapshot would fail again. Fall back to the checkpoint.
-        DynamicSupervisor.terminate_child(state.worker_supervisor, pid)
-        release(clear_snapshot(state, lock_id), lock_id)
-      end
-    else
-      _ ->
-        Metrics.emit(state, [:child, :failure], %{reason: :startup})
-        release(state, lock_id)
-    end
-  end
-
-  defp restore(state, pid, entry, snapshot) do
-    Metrics.timed(state, [:handoff, :restore], %{}, fn ->
-      Handoff.restore(pid, entry, snapshot)
-    end)
-  end
-
-  defp checkpoint(state, pid, entry) do
-    Metrics.timed(state, [:checkpoint, :save], %{}, fn ->
-      with {:ok, snapshot} <- Handoff.capture(pid, entry, :checkpoint, nil) do
-        Handoff.save(state.namespace, entry, snapshot)
-      end
-    end)
-  end
-
-  defp schedule_checkpoint(%{handoff: %{interval: interval}}, lock_id, pid)
-       when is_integer(interval),
-       do: Process.send_after(self(), {:checkpoint, lock_id, pid}, interval)
-
-  defp schedule_checkpoint(_, _, _), do: :ok
-
-  defp register(state, lock_id, pid, key) do
-    ref = Process.monitor(pid)
-    Groups.join({state.namespace, :worker, key}, pid)
-
-    Metrics.emit(state, [:child, :start], %{
-      key: key,
-      pid: pid
+    put_in(state.active[lock_id], %{
+      runner: runner,
+      ref: Process.monitor(runner, tag: {:runner_down, lock_id}),
+      # Set once the worker is ready to be published.
+      pid: nil,
+      entry: entry,
+      stopping: false,
+      moving: nil,
+      removers: []
     })
-
-    put_in(state.active[lock_id], %{ref: ref, pid: pid, key: key})
   end
 
-  defp stop(state, worker) do
-    Process.demonitor(worker.ref, [:flush])
-
-    if Process.alive?(state.worker_supervisor),
-      do: DynamicSupervisor.terminate_child(state.worker_supervisor, worker.pid)
-
-    Groups.leave({state.namespace, :worker, worker.key}, worker.pid)
-    Metrics.emit(state, [:child, :stop], %{reason: :shutdown})
-  end
-
-  defp remove(state, lock_id) do
+  defp withdraw(state, lock_id) do
     Groups.leave(Placement.candidates(state.namespace, lock_id), self())
     state = clear_snapshot(state, lock_id)
-    relinquish(%{state | wanted: Map.delete(state.wanted, lock_id)}, lock_id)
+    state = %{state | wanted: Map.delete(state.wanted, lock_id)}
+    if Map.has_key?(state.active, lock_id), do: stop(state, lock_id), else: state
   end
 
-  defp relinquish(state, lock_id) do
-    case Map.pop(state.active, lock_id) do
-      {nil, _} ->
-        state
-
-      {worker, remaining} ->
-        stop(state, worker)
-        release(%{state | active: remaining}, lock_id)
+  # Workers that stop together during a drain share one round trip, and a slow one
+  # does not hold back the locks of the others. Nobody waits for these locks yet.
+  defp release(state, lock_id, %{removers: []}, :stopped) do
+    if status(state) == :draining do
+      if state.released == [], do: send(self(), :release)
+      %{state | released: [lock_id | state.released]}
+    else
+      unlock(state, [lock_id])
     end
   end
 
-  defp release(state, lock_id) do
-    case Session.unlock(state.session, lock_id, state.timeout) do
+  defp release(state, lock_id, _, _), do: unlock(state, [lock_id])
+
+  # Closing a revoked session releases whatever it still holds.
+  defp unlock(%{revoked: true} = state, _), do: state
+
+  defp unlock(state, lock_ids) do
+    case Session.unlock_all(state.session, lock_ids, state.timeout) do
       {:ok, true} -> state
-      _ -> disconnect(state)
+      _ -> revoke(state)
     end
   end
 
   @impl true
   def terminate(_, state) do
-    disconnect(state)
+    pending = for {lock_id, %{stopping: false}} <- state.active, do: lock_id
+    state = pending |> Enum.reduce(state, &stop(&2, &1)) |> await_workers()
+    close(state)
     if Process.alive?(state.worker_supervisor), do: Supervisor.stop(state.worker_supervisor)
     :ok
+  end
+
+  # Losing the session here must still abort a blocked init.
+  defp await_workers(%{active: active} = state) when map_size(active) == 0, do: state
+
+  defp await_workers(%{session: session} = state) do
+    receive do
+      {{:runner_down, _}, _, _, _, _} = message ->
+        {:noreply, state} = handle_info(message, state)
+        await_workers(state)
+
+      {:EXIT, ^session, _} ->
+        await_workers(revoke(state))
+    end
   end
 end

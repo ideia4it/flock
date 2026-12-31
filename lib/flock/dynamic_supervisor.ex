@@ -52,7 +52,8 @@ defmodule Flock.DynamicSupervisor do
 
   Returns `{:ok, pid}`, `{:error, :timeout}`, `{:error, :conflict}` for an
   incompatible declaration, or `{:error, :unavailable}` when a member cannot
-  accept the request. The local named supervisor must be running.
+  accept the request or local process groups are restarting. A rejected request
+  withdraws only its own declarations. The local named supervisor must be running.
 
   ## Examples
 
