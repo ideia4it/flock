@@ -1,7 +1,7 @@
 defmodule Flock.Coordinator do
   @moduledoc false
   use GenServer, shutdown: :infinity
-  alias Flock.{Discovery, Session}
+  alias Flock.{Discovery, Placement, Session}
 
   def start_link({options, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
@@ -43,6 +43,7 @@ defmodule Flock.Coordinator do
       interval: Keyword.get(options, :interval, 250),
       timeout: Keyword.get(options, :query_timeout, 1000),
       balancer: Keyword.get(options, :balancer, Flock.Balancer),
+      rebalance: Keyword.get(options, :rebalance, :passive),
       wanted: %{},
       active: %{},
       owners: %{},
@@ -69,7 +70,9 @@ defmodule Flock.Coordinator do
       {:reply, {:error, :conflict}, state}
     else
       owners = Map.put_new_lazy(state.owners, owner, fn -> Process.monitor(owner) end)
-      entry = %{owner: owner, key: key, spec: spec, misses: 0}
+      {placement, spec} = Map.pop(spec, :placement, %{group: nil, weight: 1})
+      :pg.join(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
+      entry = %{owner: owner, key: key, spec: spec, placement: placement, misses: 0}
       state = %{state | owners: owners, wanted: Map.put(state.wanted, lock_id, entry)}
       {:reply, :ok, state, {:continue, {:claim, lock_id}}}
     end
@@ -85,7 +88,14 @@ defmodule Flock.Coordinator do
   end
 
   @impl true
-  def handle_continue({:claim, lock_id}, state), do: {:noreply, claim(state, lock_id)}
+  def handle_continue({:claim, lock_id}, state) do
+    if status(state) == :ready and is_nil(state.wanted[lock_id].placement.group) do
+      targets = Placement.initial_targets(state, lock_id)
+      {:noreply, claim(state, lock_id, targets)}
+    else
+      {:noreply, state}
+    end
+  end
 
   defp status(state) do
     cond do
@@ -115,10 +125,7 @@ defmodule Flock.Coordinator do
     if status(state) == :draining do
       {:noreply, state}
     else
-      state =
-        Enum.reduce(Map.keys(state.wanted), state, fn lock_id, current_state ->
-          claim(current_state, lock_id)
-        end)
+      state = if status(state) == :ready, do: reconcile(state), else: state
 
       delay = min(5000, state.interval * Integer.pow(2, min(state.failures, 6)))
       Process.send_after(self(), :tick, delay + :rand.uniform(max(1, div(delay, 4))))
@@ -224,21 +231,25 @@ defmodule Flock.Coordinator do
     %{state | active: %{}, session: nil}
   end
 
-  defp claim(state, lock_id) do
+  defp reconcile(state) do
+    {targets, move} = Placement.plan(state)
+    state = if Map.has_key?(state.active, move), do: relinquish(state, move), else: state
+    Enum.reduce(Map.keys(targets), state, &claim(&2, &1, targets))
+  end
+
+  defp claim(state, lock_id, targets) do
     entry = state.wanted[lock_id]
 
     cond do
-      status(state) != :ready or Map.has_key?(state.active, lock_id) ->
+      status(state) != :ready or not Map.has_key?(targets, lock_id) or
+          Map.has_key?(state.active, lock_id) ->
         state
 
-      :pg.get_members(Flock.Groups, {state.namespace, :worker, entry.key}) != [] ->
-        state
-
-      entry.misses == 0 and not preferred?(state, entry.key) ->
+      entry.misses == 0 and targets[lock_id] != node() ->
         put_in(state.wanted[lock_id].misses, 1)
 
       true ->
-        acquire(state, lock_id, entry)
+        acquire(put_in(state.wanted[lock_id].misses, 0), lock_id, entry)
     end
   end
 
@@ -248,13 +259,6 @@ defmodule Flock.Coordinator do
       {:ok, false} -> state
       _ -> disconnect(state)
     end
-  end
-
-  defp preferred?(state, key) do
-    nodes =
-      :pg.get_members(Flock.Groups, {state.namespace, :ready}) |> Enum.map(&node/1) |> Enum.uniq()
-
-    nodes == [] or state.balancer.choose_node(key, nodes) == node()
   end
 
   defp start_child(state, lock_id, entry) do
@@ -290,8 +294,11 @@ defmodule Flock.Coordinator do
   end
 
   defp remove(state, lock_id) do
-    state = %{state | wanted: Map.delete(state.wanted, lock_id)}
+    :pg.leave(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
+    relinquish(%{state | wanted: Map.delete(state.wanted, lock_id)}, lock_id)
+  end
 
+  defp relinquish(state, lock_id) do
     case Map.pop(state.active, lock_id) do
       {nil, _} ->
         state

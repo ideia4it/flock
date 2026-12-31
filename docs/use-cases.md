@@ -63,11 +63,48 @@ The explicit key matters because all four child specs normally have the same mod
 GenServer.call(Flock.via({:partition, 2}), :position)
 ```
 
-**When a node joins**, Flock leaves healthy owners in place. The balancer expresses a preference for new claims. It does not guarantee an even split. On takeover, a consumer should read its last committed offset.
+**When a node joins**, Flock leaves healthy owners in place. By default the balancer expresses a preference for new claims. It does not guarantee an even split. On takeover, a consumer should read its last committed offset.
+
+## Spread compute-intensive workers
+
+For a video processor, a report generator and encoders created on demand, use one group across both declaration styles:
+
+```elixir
+children = [
+  MyApp.Repo,
+  {Flock, repo: MyApp.Repo, rebalance: :passive},
+  Flock.singleton(MyApp.VideoProcessor, anti_affinity: :heavy, weight: 10),
+  Flock.singleton(MyApp.ReportGenerator, anti_affinity: :heavy, weight: 5),
+  Flock.distributed(MyApp.Encoder, anti_affinity: :heavy, weight: 2)
+]
+
+Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+When a large video arrives, override the family weight for that key. Use the same options on retries.
+
+```elixir
+{:ok, pid} = Flock.start_child(MyApp.Encoder, 42, weight: 8)
+Flock.whereis({MyApp.Encoder, 42})
+GenServer.call(Flock.via({MyApp.Encoder, 42}), :progress)
+:ok = Flock.terminate_child(MyApp.Encoder, 42)
+```
+
+Weights are positive integers estimating relative cost. The default is 1. Flock does not sample CPU or memory. A group is a preference across BEAM nodes. Two VMs on one host can still compete for the same CPU.
+
+| Available nodes | Expected placement for three heavy workers |
+| --- | --- |
+| One | All three run together. |
+| Two | Prefer two on one node and one on the other. |
+| Three | Prefer one on each node. |
+
+These examples assume all nodes are visible and eligible when placing the work. With passive placement, joining nodes only affect new claims. With `:active`, an existing worker can stop and restart elsewhere. Save checkpoints before enabling it. A new PID has fresh memory.
 
 ## One worker per active account
 
-Suppose an account becomes active after boot. The application knows which accounts are active and can list them again after a restart. Add one named declaration group to the tree:
+Suppose an account becomes active after boot. The application knows which accounts are active and can list them again after a restart. For a single worker family, add `Flock.distributed(MyApp.Account)` after Flock and call `Flock.start_child(MyApp.Account, 42)`. Its key is `{MyApp.Account, 42}`. Replay the same requests after joins and restarts.
+
+If you need a custom group name or key, use the lower-level API instead:
 
 ```elixir
 children = [

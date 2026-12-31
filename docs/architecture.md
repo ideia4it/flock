@@ -19,23 +19,34 @@ flowchart TD
 ## One key from start to finish
 
 1. The coordinator hashes the namespace and key into a signed 64-bit advisory lock ID. Use strings, atoms, integers or tuples of stable values. Avoid PIDs, references and functions in keys. The ID space is finite. Collisions can block unrelated keys.
-2. A healthy visible worker keeps its place. For a new key, rendezvous hashing chooses a preferred node. Other candidates defer one reconciliation round. The first session granted the lock wins. A custom balancer implements `Flock.Balancer`.
+2. By default a healthy visible worker keeps its place. For new keys, rendezvous hashing breaks ties after group count and weight. Other candidates defer one reconciliation round. The first session granted the lock wins. A custom balancer implements `Flock.Balancer`.
 3. The coordinator starts the child under a local OTP DynamicSupervisor. It monitors the PID and publishes it through Erlang's process groups. The worker is temporary in that supervisor. Flock retries the declaration after the PID exits, including after a normal exit. Use long-lived processes here. A completed one-shot task would run again.
 4. Removing a local declaration stops its child before unlocking. A failed start releases the lock. Another eligible declaration can win the next attempt.
 
 A namespace shares one key space across singleton declarations and dynamic pools. The coordinator serializes starts and stops. Keep init and terminate short, give children finite shutdown timeouts and avoid synchronous calls back into the coordinator from either callback.
 
+## Placement decisions
+
+Each coordinator advertises the keys it can run via Erlang process groups. A candidate must be ready and declare the key. Each coordinator estimates load from the visible owners of its declared keys. Run matching declarations on all eligible nodes.
+
+At reconciliation, pending keys are ordered by descending weight and then by stable lock ID. Each choice counts toward the next key's projected load. A candidate with fewer workers in the same nonempty anti-affinity group wins first. The next comparison is total weight across all groups, then the configured balancer. Ungrouped workers skip the group comparison.
+
+These reservations are local to the calculation. Membership can lag, particularly during concurrent starts and network partitions. Placement is a preference. Only the per-key PostgreSQL advisory lock authorizes startup. There is no extra lock or connection per group.
+
+Active mode evaluates one move per settled snapshot when all locally declared keys have visible owners. It considers the source load after subtracting the worker. A move must reduce the group imbalance or improve weight balance without worsening group balance. The source stops its worker before unlocking. The destination still has to claim the key. A handoff can cause brief downtime.
+
 ## Connection options
 
 | Option | Meaning |
 | --- | --- |
-| `namespace` | Required. Keep it identical across rolling versions. |
+| `namespace` | Defaults to the Repo module. Required with only connection options. Keep it identical across rolling versions. |
 | `connection` | Postgrex options for the lock session and optional listener. Pass an empty list for environment defaults. |
 | `repo` | Alternative to connection. Read standard connection settings from a module that exports config/0. The Repo pool is never checked out. |
 | `name` | Local coordinator atom, default Flock. Use the matching flock option on declarations. |
 | `interval` | Base reconciliation interval in milliseconds, default 250. Retries add jitter and connection failures back off. |
 | `query_timeout` | Milliseconds to wait for a session reply, default 1000. An ambiguous response discards the session. |
-| `balancer` | Placement module, default Flock.Balancer. |
+| `balancer` | Breaks ties among eligible nodes, default Flock.Balancer. |
+| `rebalance` | `:passive` by default. Use `:active` to allow restarts for better placement. |
 | `discovery` | Allowlist of peer node atoms, disabled by default. |
 
 ### Session lifetime and SQL

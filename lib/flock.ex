@@ -24,8 +24,9 @@ defmodule Flock do
 
   * One recovery loop for the cluster — use `singleton/2`.
   * A fixed set of partitions — declare one singleton per partition with a distinct key.
-  * Accounts created at runtime — add an optional `Flock.DynamicSupervisor`
-    and call `Flock.DynamicSupervisor.ensure_child/3` for each account.
+  * Accounts created at runtime — use `distributed/2` and `start_child/3`.
+  * Resource-intensive workers — give them a shared `:anti_affinity` group.
+    A single node can run the whole group.
 
   Keys share a namespace across all three patterns. See the
   [use cases](use-cases.html) for complete supervision trees.
@@ -47,7 +48,7 @@ defmodule Flock do
 
   ## Options
 
-  * `:namespace` — required, stable across participating nodes and rolling releases.
+  * `:namespace` — defaults to the Repo module. Required without a Repo. Keep it stable across releases.
   * `:repo` — module providing database settings through `config/0`.
   * `:connection` — explicit Postgrex options instead of `:repo`. Use `[]` for
     environment defaults. Use a direct or session-pooled connection.
@@ -56,7 +57,9 @@ defmodule Flock do
   * `:query_timeout` — session reply timeout in milliseconds, defaults to 1,000.
   * `:discovery` — trusted peer node names, defaults to `[]`. A nonempty list
     opens a second connection for notifications.
-  * `:balancer` — placement module implementing `Flock.Balancer`.
+  * `:balancer` — breaks placement ties using `Flock.Balancer` by default.
+  * `:rebalance` — `:passive` (default) keeps healthy owners. `:active` may
+    stop and restart a worker to improve placement, losing in-memory state.
 
   ## Examples
 
@@ -69,6 +72,11 @@ defmodule Flock do
 
   @impl true
   def init(options) do
+    options = Keyword.put_new_lazy(options, :namespace, fn -> Keyword.fetch!(options, :repo) end)
+
+    if Keyword.get(options, :rebalance, :passive) not in [:active, :passive],
+      do: raise(ArgumentError, "expected :active or :passive")
+
     # Lookup must work from inside a child init, while the coordinator is waiting.
     :persistent_term.put(
       {Flock, Keyword.get(options, :name, Flock)},
@@ -86,9 +94,14 @@ defmodule Flock do
   of the same module, and `:flock` to select a named coordinator. Starting the
   declaration does not wait for a visible worker.
 
+  Set `:anti_affinity` to a shared group to prefer separate BEAM nodes.
+  Set `:weight` to a positive integer (default 1) to estimate relative load.
+  A single eligible node still runs every worker.
+
   ## Examples
 
-      Flock.singleton(MyApp.Recovery)
+      Flock.singleton(MyApp.VideoProcessor, anti_affinity: :heavy, weight: 10)
+      Flock.singleton(MyApp.ImageProcessor, anti_affinity: :heavy, weight: 5)
       Flock.singleton({MyApp.Consumer, 3}, key: {:partition, 3})
 
   Inspect the generated child ID without connecting to PostgreSQL:
@@ -98,7 +111,7 @@ defmodule Flock do
       {Flock, Flock, :counter}
   """
   def singleton(child, options \\ []) do
-    spec = Supervisor.child_spec(child, [])
+    spec = Flock.Placement.spec(child, options)
     key = Keyword.get(options, :key, spec.id)
     name = Keyword.get(options, :flock, __MODULE__)
 
@@ -108,6 +121,47 @@ defmodule Flock do
       shutdown: :infinity
     }
   end
+
+  @doc """
+  Declares a worker family. The module doubles as the local declaration name.
+  Set default `:anti_affinity` and `:weight` here or override them per request.
+  Reserve the module name for this declaration group and leave workers unnamed.
+  Replay desired keys after joins and restarts as described in `Flock.DynamicSupervisor`.
+
+  ## Examples
+
+      Flock.distributed(MyApp.Encoder, anti_affinity: :heavy, weight: 5)
+  """
+  def distributed(module, options \\ []) do
+    Flock.DynamicSupervisor.child_spec(Keyword.put(options, :name, module))
+  end
+
+  @doc """
+  Ensures one worker for the given module and argument, keyed by `{module, argument}`.
+  Pass a stable identifier. See `Flock.DynamicSupervisor.ensure_child/3` for errors.
+
+  ## Examples
+
+      {:ok, pid} = Flock.start_child(MyApp.Encoder, 42, weight: 10)
+      GenServer.call(Flock.via({MyApp.Encoder, 42}), :progress)
+  """
+  def start_child(module, argument, options \\ []) do
+    Flock.DynamicSupervisor.ensure_child(
+      module,
+      {module, argument},
+      Keyword.put(options, :key, {module, argument})
+    )
+  end
+
+  @doc """
+  Withdraws a dynamic worker from visible peers. Stop replaying its key first.
+
+  ## Examples
+
+      :ok = Flock.terminate_child(MyApp.Encoder, 42)
+  """
+  def terminate_child(module, argument),
+    do: Flock.DynamicSupervisor.terminate_child(module, {module, argument})
 
   @doc """
   Closes local admission, stops coordinated workers and releases the session.
