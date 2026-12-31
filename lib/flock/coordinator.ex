@@ -51,6 +51,9 @@ defmodule Flock.Coordinator do
       failures: 0
     }
 
+    # The registered name is already ours, so a rejected start never gets here and
+    # cannot redirect lookups. Workers may look up siblings from their own init.
+    :persistent_term.put({Flock, Keyword.get(options, :name, Flock)}, state.namespace)
     :pg.join(Flock.Groups, {state.namespace, :metrics}, self())
     send(self(), :tick)
     {:ok, state}
