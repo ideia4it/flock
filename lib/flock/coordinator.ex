@@ -3,21 +3,21 @@ defmodule Flock.Coordinator do
   use GenServer, shutdown: :infinity
   alias Flock.{Discovery, Session}
 
-  def start_link({opts, _} = args),
-    do: GenServer.start_link(__MODULE__, args, name: Keyword.get(opts, :name, Flock))
+  def start_link({options, _} = arguments),
+    do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
 
   @impl true
-  def init({opts, latch}) do
+  def init({options, drain_latch}) do
     Process.flag(:trap_exit, true)
-    {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+    {:ok, worker_supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one)
 
-    connection =
-      case Keyword.fetch(opts, :connection) do
-        {:ok, c} ->
-          c
+    connection_options =
+      case Keyword.fetch(options, :connection) do
+        {:ok, connection_options} ->
+          connection_options
 
         :error ->
-          Keyword.fetch!(opts, :repo).config()
+          Keyword.fetch!(options, :repo).config()
           |> Keyword.take([
             :username,
             :database,
@@ -31,18 +31,18 @@ defmodule Flock.Coordinator do
           ])
       end
 
-    s = %{
-      ns: Keyword.fetch!(opts, :namespace),
-      latch: latch,
-      sup: sup,
-      db: nil,
-      connection: Keyword.put_new(connection, :connect_timeout, 1000),
+    state = %{
+      namespace: Keyword.fetch!(options, :namespace),
+      drain_latch: drain_latch,
+      worker_supervisor: worker_supervisor,
+      session: nil,
+      connection_options: Keyword.put_new(connection_options, :connect_timeout, 1000),
       discovery:
-        Discovery.new(Keyword.fetch!(opts, :namespace), Keyword.get(opts, :discovery, [])),
+        Discovery.new(Keyword.fetch!(options, :namespace), Keyword.get(options, :discovery, [])),
       connecting: %{},
-      interval: Keyword.get(opts, :interval, 250),
-      timeout: Keyword.get(opts, :query_timeout, 1000),
-      balancer: Keyword.get(opts, :balancer, Flock.Balancer),
+      interval: Keyword.get(options, :interval, 250),
+      timeout: Keyword.get(options, :query_timeout, 1000),
+      balancer: Keyword.get(options, :balancer, Flock.Balancer),
       wanted: %{},
       active: %{},
       owners: %{},
@@ -50,245 +50,275 @@ defmodule Flock.Coordinator do
     }
 
     send(self(), :tick)
-    {:ok, s}
+    {:ok, state}
   end
 
   @impl true
-  def handle_call(:namespace, _, s), do: {:reply, s.ns, s}
-  def handle_call(:status, _, s), do: {:reply, status(s), s}
+  def handle_call(:namespace, _, state), do: {:reply, state.namespace, state}
+  def handle_call(:status, _, state), do: {:reply, status(state), state}
 
-  def handle_call(:drain, _, s) do
-    :atomics.put(s.latch, 1, 1)
-    {:reply, :ok, disconnect(s)}
+  def handle_call(:drain, _, state) do
+    :atomics.put(state.drain_latch, 1, 1)
+    {:reply, :ok, disconnect(state)}
   end
 
-  def handle_call({:declare, owner, key, spec}, _, s) do
-    id = Session.id(s.ns, key)
+  def handle_call({:declare, owner, key, spec}, _, state) do
+    lock_id = Session.id(state.namespace, key)
 
-    if Map.has_key?(s.wanted, id) do
-      {:reply, {:error, :conflict}, s}
+    if Map.has_key?(state.wanted, lock_id) do
+      {:reply, {:error, :conflict}, state}
     else
-      owners = Map.put_new_lazy(s.owners, owner, fn -> Process.monitor(owner) end)
+      owners = Map.put_new_lazy(state.owners, owner, fn -> Process.monitor(owner) end)
       entry = %{owner: owner, key: key, spec: spec, misses: 0}
-      s = %{s | owners: owners, wanted: Map.put(s.wanted, id, entry)}
-      {:reply, :ok, s, {:continue, {:claim, id}}}
+      state = %{state | owners: owners, wanted: Map.put(state.wanted, lock_id, entry)}
+      {:reply, :ok, state, {:continue, {:claim, lock_id}}}
     end
   end
 
-  def handle_call({:remove, owner, key}, _, s) do
-    id = Session.id(s.ns, key)
+  def handle_call({:remove, owner, key}, _, state) do
+    lock_id = Session.id(state.namespace, key)
 
-    case s.wanted[id] do
-      %{owner: ^owner, key: ^key} -> {:reply, :ok, remove(s, id)}
-      _ -> {:reply, :ok, s}
+    case state.wanted[lock_id] do
+      %{owner: ^owner, key: ^key} -> {:reply, :ok, remove(state, lock_id)}
+      _ -> {:reply, :ok, state}
     end
   end
 
   @impl true
-  def handle_continue({:claim, id}, s), do: {:noreply, claim(s, id)}
+  def handle_continue({:claim, lock_id}, state), do: {:noreply, claim(state, lock_id)}
 
-  defp status(s) do
+  defp status(state) do
     cond do
-      :atomics.get(s.latch, 1) == 1 -> :draining
-      is_nil(s.db) -> :disconnected
+      :atomics.get(state.drain_latch, 1) == 1 -> :draining
+      is_nil(state.session) -> :disconnected
       true -> :ready
     end
   end
 
   @impl true
-  def handle_info(:tick, s) do
-    s =
-      case status(s) do
+  def handle_info(:tick, state) do
+    state =
+      case status(state) do
         :draining ->
-          s
+          state
 
         :disconnected ->
-          connect(s)
+          connect(state)
 
         :ready ->
-          case heartbeat(s) do
-            {:ok, _} -> s
-            _ -> disconnect(s)
+          case heartbeat(state) do
+            {:ok, _} -> state
+            _ -> disconnect(state)
           end
       end
 
-    if status(s) == :draining do
-      {:noreply, s}
+    if status(state) == :draining do
+      {:noreply, state}
     else
-      s = Enum.reduce(Map.keys(s.wanted), s, fn id, acc -> claim(acc, id) end)
-      delay = min(5000, s.interval * Integer.pow(2, min(s.failures, 6)))
+      state =
+        Enum.reduce(Map.keys(state.wanted), state, fn lock_id, current_state ->
+          claim(current_state, lock_id)
+        end)
+
+      delay = min(5000, state.interval * Integer.pow(2, min(state.failures, 6)))
       Process.send_after(self(), :tick, delay + :rand.uniform(max(1, div(delay, 4))))
-      {:noreply, s}
+      {:noreply, state}
     end
   end
 
-  def handle_info({:announcement, db, channel, payload}, %{db: db} = s) do
-    peer = Discovery.peer(s.discovery, channel, payload)
+  def handle_info({:announcement, session, channel, payload}, %{session: session} = state) do
+    peer = Discovery.peer(state.discovery, channel, payload)
 
-    if peer && peer != node() && peer not in Node.list() && not Map.has_key?(s.connecting, peer) do
+    if peer && peer != node() && peer not in Node.list() &&
+         not Map.has_key?(state.connecting, peer) do
       {_, ref} = spawn_monitor(fn -> Node.connect(peer) end)
-      {:noreply, put_in(s.connecting[peer], ref)}
+      {:noreply, put_in(state.connecting[peer], ref)}
     else
-      {:noreply, s}
+      {:noreply, state}
     end
   end
 
-  def handle_info({:EXIT, db, _}, %{db: db} = s), do: {:noreply, disconnect(s)}
+  def handle_info({:EXIT, session, _}, %{session: session} = state),
+    do: {:noreply, disconnect(state)}
 
-  def handle_info({:EXIT, sup, reason}, %{sup: sup} = s),
-    do: {:stop, {:supervisor_exit, reason}, s}
+  def handle_info(
+        {:EXIT, worker_supervisor, reason},
+        %{worker_supervisor: worker_supervisor} = state
+      ),
+      do: {:stop, {:supervisor_exit, reason}, state}
 
-  def handle_info({:DOWN, ref, :process, pid, _}, s) do
+  def handle_info({:DOWN, ref, :process, pid, _}, state) do
     cond do
-      ref in Map.values(s.connecting) ->
-        {:noreply, %{s | connecting: Map.reject(s.connecting, fn {_, v} -> v == ref end)}}
+      ref in Map.values(state.connecting) ->
+        {:noreply,
+         %{
+           state
+           | connecting:
+               Map.reject(state.connecting, fn {_, monitor_ref} -> monitor_ref == ref end)
+         }}
 
-      s.owners[pid] == ref ->
-        {:noreply, withdraw_owner(s, pid)}
+      state.owners[pid] == ref ->
+        {:noreply, withdraw_owner(state, pid)}
 
       true ->
-        child_down(s, ref)
+        child_down(state, ref)
     end
   end
 
-  def handle_info(_, s), do: {:noreply, s}
+  def handle_info(_, state), do: {:noreply, state}
 
-  defp withdraw_owner(s, pid) do
-    s =
-      Enum.reduce(s.wanted, s, fn {id, entry}, acc ->
-        if entry.owner == pid, do: remove(acc, id), else: acc
+  defp withdraw_owner(state, pid) do
+    state =
+      Enum.reduce(state.wanted, state, fn {lock_id, entry}, current_state ->
+        if entry.owner == pid, do: remove(current_state, lock_id), else: current_state
       end)
 
-    %{s | owners: Map.delete(s.owners, pid)}
+    %{state | owners: Map.delete(state.owners, pid)}
   end
 
-  defp child_down(s, ref) do
-    case Enum.find(s.active, fn {_, item} -> item.ref == ref end) do
-      nil -> {:noreply, s}
-      {id, _} -> {:noreply, release(%{s | active: Map.delete(s.active, id)}, id)}
+  defp child_down(state, ref) do
+    case Enum.find(state.active, fn {_, worker} -> worker.ref == ref end) do
+      nil ->
+        {:noreply, state}
+
+      {lock_id, _} ->
+        {:noreply, release(%{state | active: Map.delete(state.active, lock_id)}, lock_id)}
     end
   end
 
-  defp heartbeat(%{discovery: {_, peers}} = s) when map_size(peers) == 0,
-    do: Session.query(s.db, "SELECT 1", s.timeout)
+  defp heartbeat(%{discovery: {_, peers}} = state) when map_size(peers) == 0,
+    do: Session.query(state.session, "SELECT 1", state.timeout)
 
-  defp heartbeat(s), do: Discovery.announce(s.db, s.discovery, s.timeout)
+  defp heartbeat(state), do: Discovery.announce(state.session, state.discovery, state.timeout)
 
-  defp connect(s) do
-    case Session.start_link(s.connection) do
-      {:ok, db} ->
-        case listen(db, s) do
+  defp connect(state) do
+    case Session.start_link(state.connection_options) do
+      {:ok, session} ->
+        case listen(session, state) do
           :ok ->
-            :pg.join(Flock.Groups, {s.ns, :ready}, self())
-            %{s | db: db, failures: 0}
+            :pg.join(Flock.Groups, {state.namespace, :ready}, self())
+            %{state | session: session, failures: 0}
 
           :error ->
-            Process.exit(db, :kill)
-            %{s | failures: s.failures + 1}
+            Process.exit(session, :kill)
+            %{state | failures: state.failures + 1}
         end
 
       _ ->
-        %{s | failures: s.failures + 1}
+        %{state | failures: state.failures + 1}
     end
   end
 
-  defp listen(_db, %{discovery: {_, peers}}) when map_size(peers) == 0, do: :ok
+  defp listen(_session, %{discovery: {_, peers}}) when map_size(peers) == 0, do: :ok
 
-  defp listen(db, s), do: Discovery.listen(db, s.discovery, s.timeout)
+  defp listen(session, state), do: Discovery.listen(session, state.discovery, state.timeout)
 
-  defp disconnect(%{db: nil} = s), do: s
+  defp disconnect(%{session: nil} = state), do: state
 
-  defp disconnect(s) do
-    :pg.leave(Flock.Groups, {s.ns, :ready}, self())
-    Enum.each(s.active, fn {_, item} -> stop(s, item) end)
-    Process.exit(s.db, :kill)
-    %{s | active: %{}, db: nil}
+  defp disconnect(state) do
+    :pg.leave(Flock.Groups, {state.namespace, :ready}, self())
+    Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
+    Process.exit(state.session, :kill)
+    %{state | active: %{}, session: nil}
   end
 
-  defp claim(s, id) do
-    entry = s.wanted[id]
+  defp claim(state, lock_id) do
+    entry = state.wanted[lock_id]
 
     cond do
-      status(s) != :ready or Map.has_key?(s.active, id) ->
-        s
+      status(state) != :ready or Map.has_key?(state.active, lock_id) ->
+        state
 
-      :pg.get_members(Flock.Groups, {s.ns, :worker, entry.key}) != [] ->
-        s
+      :pg.get_members(Flock.Groups, {state.namespace, :worker, entry.key}) != [] ->
+        state
 
-      entry.misses == 0 and not preferred?(s, entry.key) ->
-        put_in(s.wanted[id].misses, 1)
+      entry.misses == 0 and not preferred?(state, entry.key) ->
+        put_in(state.wanted[lock_id].misses, 1)
 
       true ->
-        acquire(s, id, entry)
+        acquire(state, lock_id, entry)
     end
   end
 
-  defp acquire(s, id, entry) do
-    case Session.query(s.db, "SELECT pg_try_advisory_lock(#{id}::bigint)", s.timeout) do
-      {:ok, "t"} -> start_child(s, id, entry)
-      {:ok, "f"} -> s
-      _ -> disconnect(s)
+  defp acquire(state, lock_id, entry) do
+    case Session.query(
+           state.session,
+           "SELECT pg_try_advisory_lock(#{lock_id}::bigint)",
+           state.timeout
+         ) do
+      {:ok, "t"} -> start_child(state, lock_id, entry)
+      {:ok, "f"} -> state
+      _ -> disconnect(state)
     end
   end
 
-  defp preferred?(s, key) do
-    nodes = :pg.get_members(Flock.Groups, {s.ns, :ready}) |> Enum.map(&node/1) |> Enum.uniq()
-    nodes == [] or s.balancer.choose_node(key, nodes) == node()
+  defp preferred?(state, key) do
+    nodes =
+      :pg.get_members(Flock.Groups, {state.namespace, :ready}) |> Enum.map(&node/1) |> Enum.uniq()
+
+    nodes == [] or state.balancer.choose_node(key, nodes) == node()
   end
 
-  defp start_child(s, id, entry) do
+  defp start_child(state, lock_id, entry) do
     spec = Map.put(entry.spec, :restart, :temporary)
 
-    case DynamicSupervisor.start_child(s.sup, spec) do
-      {:ok, pid} -> register(s, id, pid, entry.key)
-      {:ok, pid, _} -> register(s, id, pid, entry.key)
-      _ -> release(s, id)
+    case DynamicSupervisor.start_child(state.worker_supervisor, spec) do
+      {:ok, pid} -> register(state, lock_id, pid, entry.key)
+      {:ok, pid, _} -> register(state, lock_id, pid, entry.key)
+      _ -> release(state, lock_id)
     end
   end
 
-  defp register(s, id, pid, key) do
+  defp register(state, lock_id, pid, key) do
     ref = Process.monitor(pid)
-    :pg.join(Flock.Groups, {s.ns, :worker, key}, pid)
+    :pg.join(Flock.Groups, {state.namespace, :worker, key}, pid)
 
     :telemetry.execute([:flock, :child, :start], %{count: 1}, %{
-      namespace: s.ns,
+      namespace: state.namespace,
       key: key,
       pid: pid
     })
 
-    put_in(s.active[id], %{ref: ref, pid: pid, key: key})
+    put_in(state.active[lock_id], %{ref: ref, pid: pid, key: key})
   end
 
-  defp stop(s, item) do
-    Process.demonitor(item.ref, [:flush])
-    if Process.alive?(s.sup), do: DynamicSupervisor.terminate_child(s.sup, item.pid)
-    :pg.leave(Flock.Groups, {s.ns, :worker, item.key}, item.pid)
+  defp stop(state, worker) do
+    Process.demonitor(worker.ref, [:flush])
+
+    if Process.alive?(state.worker_supervisor),
+      do: DynamicSupervisor.terminate_child(state.worker_supervisor, worker.pid)
+
+    :pg.leave(Flock.Groups, {state.namespace, :worker, worker.key}, worker.pid)
   end
 
-  defp remove(s, id) do
-    s = %{s | wanted: Map.delete(s.wanted, id)}
+  defp remove(state, lock_id) do
+    state = %{state | wanted: Map.delete(state.wanted, lock_id)}
 
-    case Map.pop(s.active, id) do
+    case Map.pop(state.active, lock_id) do
       {nil, _} ->
-        s
+        state
 
-      {item, remaining} ->
-        stop(s, item)
-        release(%{s | active: remaining}, id)
+      {worker, remaining} ->
+        stop(state, worker)
+        release(%{state | active: remaining}, lock_id)
     end
   end
 
-  defp release(s, id) do
-    case Session.query(s.db, "SELECT pg_advisory_unlock(#{id}::bigint)", s.timeout) do
-      {:ok, "t"} -> s
-      _ -> disconnect(s)
+  defp release(state, lock_id) do
+    case Session.query(
+           state.session,
+           "SELECT pg_advisory_unlock(#{lock_id}::bigint)",
+           state.timeout
+         ) do
+      {:ok, "t"} -> state
+      _ -> disconnect(state)
     end
   end
 
   @impl true
-  def terminate(_, s) do
-    disconnect(s)
-    if Process.alive?(s.sup), do: Supervisor.stop(s.sup)
+  def terminate(_, state) do
+    disconnect(state)
+    if Process.alive?(state.worker_supervisor), do: Supervisor.stop(state.worker_supervisor)
     :ok
   end
 end

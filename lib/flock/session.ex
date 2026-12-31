@@ -1,13 +1,13 @@
 defmodule Flock.Session do
   @moduledoc false
   @behaviour Postgrex.SimpleConnection
-  alias Postgrex.SimpleConnection, as: DB
+  alias Postgrex.SimpleConnection
 
-  def start_link(opts) do
-    DB.start_link(
+  def start_link(options) do
+    SimpleConnection.start_link(
       __MODULE__,
       self(),
-      Keyword.merge(opts, auto_reconnect: false, sync_connect: true)
+      Keyword.merge(options, auto_reconnect: false, sync_connect: true)
     )
   end
 
@@ -21,8 +21,8 @@ defmodule Flock.Session do
     id
   end
 
-  def query(db, sql, timeout) do
-    case DB.call(db, sql, timeout) do
+  def query(session, sql, timeout) do
+    case SimpleConnection.call(session, sql, timeout) do
       [%Postgrex.Result{rows: [[value]]}] -> {:ok, value}
       [%Postgrex.Result{command: :listen}] -> :ok
       _ -> :error
@@ -43,7 +43,7 @@ defmodule Flock.Session do
   def handle_call(sql, from, {owner, _}), do: {:query, sql, {owner, from}}
   @impl true
   def handle_result(result, {owner, from}) do
-    DB.reply(from, result)
+    SimpleConnection.reply(from, result)
     {:noreply, {owner, nil}}
   end
 end

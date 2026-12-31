@@ -7,6 +7,6 @@ defmodule FlockLab.Worker do
     {:ok, parent}
   end
 
-  def handle_info(:ping, s), do: {:noreply, s}
-  def handle_call(:ping, _, s), do: {:reply, :pong, s}
+  def handle_info(:ping, state), do: {:noreply, state}
+  def handle_call(:ping, _, state), do: {:reply, :pong, state}
 end

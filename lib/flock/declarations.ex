@@ -2,89 +2,92 @@ defmodule Flock.Declarations do
   @moduledoc false
   use GenServer
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+  def start_link(options),
+    do: GenServer.start_link(__MODULE__, options, Keyword.take(options, [:name]))
+
   @impl true
-  def init(opts) do
+  def init(options) do
     Process.flag(:trap_exit, true)
 
     state = %{
-      server: Keyword.get(opts, :flock, Flock),
-      specs: Map.new(Keyword.get(opts, :initial, [])),
-      pool: opts[:name],
+      server: Keyword.get(options, :flock, Flock),
+      specs: Map.new(Keyword.get(options, :initial, [])),
+      pool: options[:name],
       monitor: nil,
-      ns: nil
+      namespace: nil
     }
 
     {:ok, attach(state)}
   end
 
-  defp attach(s) do
-    case Process.whereis(s.server) do
+  defp attach(state) do
+    case Process.whereis(state.server) do
       nil ->
         Process.send_after(self(), :attach, 25)
-        s
+        state
 
       pid ->
         ref = Process.monitor(pid)
-        ns = GenServer.call(pid, :namespace, :infinity)
-        if s.pool, do: :pg.join(Flock.Groups, {ns, :pool, s.pool}, self())
+        namespace = GenServer.call(pid, :namespace, :infinity)
+        if state.pool, do: :pg.join(Flock.Groups, {namespace, :pool, state.pool}, self())
 
-        Enum.each(s.specs, fn {k, spec} ->
-          :ok = GenServer.call(pid, {:declare, self(), k, spec}, :infinity)
+        Enum.each(state.specs, fn {key, spec} ->
+          :ok = GenServer.call(pid, {:declare, self(), key, spec}, :infinity)
         end)
 
-        %{s | monitor: ref, ns: ns}
+        %{state | monitor: ref, namespace: namespace}
     end
   end
 
   @impl true
-  def handle_info({:DOWN, ref, _, _, _}, %{monitor: ref} = s) do
-    if s.pool, do: :pg.leave(Flock.Groups, {s.ns, :pool, s.pool}, self())
-    {:noreply, attach(%{s | monitor: nil})}
+  def handle_info({:DOWN, ref, _, _, _}, %{monitor: ref} = state) do
+    if state.pool, do: :pg.leave(Flock.Groups, {state.namespace, :pool, state.pool}, self())
+    {:noreply, attach(%{state | monitor: nil})}
   end
 
-  def handle_info(:attach, s), do: {:noreply, attach(s)}
-  def handle_info(_, s), do: {:noreply, s}
+  def handle_info(:attach, state), do: {:noreply, attach(state)}
+  def handle_info(_, state), do: {:noreply, state}
 
   @impl true
-  def handle_call(:info, _, s), do: {:reply, {s.server, s.ns}, s}
+  def handle_call(:info, _, state), do: {:reply, {state.server, state.namespace}, state}
 
-  def handle_call({:check, _, _}, _, %{monitor: nil} = s), do: {:reply, {:error, :unavailable}, s}
+  def handle_call({:check, _, _}, _, %{monitor: nil} = state),
+    do: {:reply, {:error, :unavailable}, state}
 
-  def handle_call({:check, key, spec}, _, s) do
+  def handle_call({:check, key, spec}, _, state) do
     result =
-      case s.specs do
+      case state.specs do
         %{^key => ^spec} -> :ok
         %{^key => _} -> {:error, :conflict}
         _ -> :ok
       end
 
-    {:reply, result, s}
+    {:reply, result, state}
   end
 
-  def handle_call({:add, key, spec}, _, s) do
-    case s.specs do
+  def handle_call({:add, key, spec}, _, state) do
+    case state.specs do
       %{^key => ^spec} ->
-        {:reply, :ok, s}
+        {:reply, :ok, state}
 
       %{^key => _} ->
-        {:reply, {:error, :conflict}, s}
+        {:reply, {:error, :conflict}, state}
 
       _ ->
-        case call(s.server, {:declare, self(), key, spec}) do
-          :ok -> {:reply, :added, put_in(s.specs[key], spec)}
-          error -> {:reply, error, s}
+        case call(state.server, {:declare, self(), key, spec}) do
+          :ok -> {:reply, :added, put_in(state.specs[key], spec)}
+          error -> {:reply, error, state}
         end
     end
   end
 
-  def handle_call({:remove, key}, _, s) do
-    call(s.server, {:remove, self(), key})
-    {:reply, :ok, %{s | specs: Map.delete(s.specs, key)}}
+  def handle_call({:remove, key}, _, state) do
+    call(state.server, {:remove, self(), key})
+    {:reply, :ok, %{state | specs: Map.delete(state.specs, key)}}
   end
 
-  defp call(server, msg) do
-    GenServer.call(server, msg, :infinity)
+  defp call(server, message) do
+    GenServer.call(server, message, :infinity)
   catch
     :exit, _ -> {:error, :unavailable}
   end
