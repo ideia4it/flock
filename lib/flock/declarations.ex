@@ -12,7 +12,15 @@ defmodule Flock.Declarations do
     state = %{
       server: Keyword.get(options, :flock, Flock),
       specs: Map.new(Keyword.get(options, :initial, [])),
-      defaults: Keyword.take(options, [:anti_affinity, :weight]),
+      defaults:
+        Keyword.take(options, [
+          :anti_affinity,
+          :weight,
+          :handoff,
+          :version,
+          :handoff_timeout,
+          :checkpoint
+        ]),
       pool: options[:name],
       monitor: nil,
       namespace: nil

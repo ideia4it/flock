@@ -218,26 +218,33 @@ defmodule FlockTest do
     assert :disconnected = Flock.status()
   end
 
-  @tag options: [query_timeout: 50, interval: 5000]
+  # Apply the short timeout to the stalled request, after the real database handshake.
+  defp suspend_session do
+    assert :ready = Flock.status()
+    state = :sys.replace_state(Flock, &%{&1 | timeout: 50})
+    :ok = :sys.suspend(state.session)
+  end
+
+  @tag options: [interval: 5000]
   test "an ambiguous claim discards the whole session" do
-    :sys.suspend(:sys.get_state(Flock).session)
+    suspend_session()
     start_supervised!(Flock.singleton({Worker, self()}))
     assert :disconnected = Flock.status()
     refute_received {:started, _}
   end
 
-  @tag options: [query_timeout: 50, interval: 5000]
+  @tag options: [interval: 5000]
   test "an unconfirmed release also closes the session" do
     start_supervised!({PoolAPI, name: Pool})
     assert {:ok, _} = PoolAPI.ensure_child(Pool, {Worker, self()}, key: :k)
-    :sys.suspend(:sys.get_state(Flock).session)
+    suspend_session()
     assert :ok = PoolAPI.terminate_child(Pool, :k)
     assert :disconnected = Flock.status()
   end
 
-  @tag options: [query_timeout: 50, interval: 5000]
+  @tag options: [interval: 5000]
   test "silent socket loss is detected by the next heartbeat" do
-    :sys.suspend(:sys.get_state(Flock).session)
+    suspend_session()
     send(Flock, :tick)
     assert :disconnected = Flock.status()
   end

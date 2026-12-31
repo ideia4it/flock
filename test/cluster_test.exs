@@ -17,6 +17,7 @@ defmodule Flock.ClusterTest do
     :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:flock])
     :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/peer.exs")])
+    :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/resumable.exs")])
     %{peer: peer, remote: remote}
   end
 
@@ -158,5 +159,96 @@ defmodule Flock.ClusterTest do
     assert Enum.frequencies(owners(keys)) == %{node() => 2, remote => 2}
     :ok = :peer.call(peer, Supervisor, :stop, [root])
     assert eventually(fn -> owners(keys) == List.duplicate(node(), 4) end)
+  end
+
+  test "manual move can defer and then transfers state in both directions", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "handoff", connection: config(), interval: 30]
+    child = Flock.singleton({FlockLab.Resumable, self()}, key: :video, handoff: true, version: 2)
+    start_supervised!({Flock, options})
+    start_supervised!(child)
+    assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
+    owner = Flock.whereis(:video)
+    start_remote(peer, [{Flock, options}, child])
+    assert eventually(fn -> length(Flock.members()) == 2 end)
+    :ok = GenServer.call(owner, {:set, 42, true})
+    assert :defer = Flock.handoff(:video, remote)
+    assert GenServer.call(owner, :read) == 42
+    :ok = GenServer.call(owner, {:set, 43, false})
+    assert :ok = Flock.handoff(:video, remote)
+    assert_receive {:snapshot, ^owner, %{reason: :manual, destination: ^remote, key: :video}}
+    assert_receive {:restore, other, %{reason: :manual, version: 2}, 43}, 500
+    assert node(other) == remote
+    refute Process.alive?(owner)
+    assert GenServer.call(other, :read) == 43
+    :ok = :peer.call(peer, Flock, :drain, [])
+    assert_receive {:restore, last, %{reason: :drain, source: ^remote}, 43}, 500
+    assert eventually(fn -> Flock.whereis(:video) == last end)
+    assert GenServer.call(last, :read) == 43
+  end
+
+  test "a target that stops responding leaves the original worker usable", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "timeout", connection: config(), interval: 30]
+
+    child =
+      Flock.singleton({FlockLab.Resumable, self()},
+        key: :video,
+        handoff: true,
+        handoff_timeout: 60
+      )
+
+    start_supervised!({Flock, options})
+    start_supervised!(child)
+    assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
+    owner = Flock.whereis(:video)
+    start_remote(peer, [{Flock, options}, child])
+    coordinator = :peer.call(peer, Process, :whereis, [Flock])
+    assert eventually(fn -> coordinator in Flock.members() end)
+    :ok = :sys.suspend(coordinator)
+
+    try do
+      assert {:error, :unavailable} = Flock.handoff(:video, remote)
+      assert_receive {:snapshot, ^owner, %{reason: :manual}}, 300
+      assert GenServer.call(owner, :read) == 0
+    after
+      :sys.resume(coordinator)
+    end
+  end
+
+  test "active rebalancing waits for a safe snapshot and restores the selected key", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "safe", connection: config(), interval: 25, rebalance: :active]
+
+    children =
+      for key <- [:first, :second] do
+        Flock.singleton({FlockLab.Resumable, self()},
+          key: key,
+          handoff: true,
+          anti_affinity: :heavy
+        )
+      end
+
+    start_supervised!({Flock, options})
+    Enum.each(children, &start_supervised!/1)
+    assert eventually(fn -> owners([:first, :second]) == [node(), node()] end)
+    for key <- [:first, :second], do: GenServer.call(Flock.whereis(key), {:set, 33, true})
+    start_remote(peer, [{Flock, options} | children])
+    assert_receive {:snapshot, pid, %{reason: :rebalance, key: key}}, 600
+    assert GenServer.call(pid, :read) == 33
+    :ok = GenServer.call(pid, {:set, 34, false})
+    assert_receive {:restore, other, %{reason: :rebalance, key: ^key}, 34}, 600
+    assert node(other) == remote
+    assert eventually(fn -> Flock.whereis(key) == other end)
+    refute Process.alive?(pid)
   end
 end

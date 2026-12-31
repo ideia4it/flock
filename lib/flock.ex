@@ -34,7 +34,7 @@ defmodule Flock do
   ## Ownership and recovery
 
   Each coordinator uses one dedicated connection to the same writable PostgreSQL
-  database. A worker restarts with fresh memory on takeover. A paused worker
+  database. A worker starts fresh by default. See `Flock.Handoff` for snapshot recovery. A paused worker
   can outlive its lock. Persist progress and make external effects idempotent.
   See [How ownership works](architecture.html) for connection and shutdown details.
   """
@@ -162,6 +162,16 @@ defmodule Flock do
   """
   def terminate_child(module, argument),
     do: Flock.DynamicSupervisor.terminate_child(module, {module, argument})
+
+  @doc """
+  Requests a planned handoff from the local owner to an eligible node.
+  Returns `:ok` once the source has released ownership. The new PID may
+  still be starting. A busy worker can return `:defer`.
+
+      Flock.handoff(:video, :"app@second")
+  """
+  def handoff(key, destination, server \\ __MODULE__),
+    do: GenServer.call(server, {:handoff, key, destination}, :infinity)
 
   @doc """
   Closes local admission, stops coordinated workers and releases the session.
