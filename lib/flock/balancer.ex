@@ -6,6 +6,8 @@ defmodule Flock.Balancer do
   @callback choose_node(term(), [node()]) :: node()
   @doc "Rendezvous hashing with a deterministic tie breaker."
   def choose_node(key, nodes) do
-    Enum.max_by(nodes, fn n -> {Flock.Session.id("placement", {key, n}), n} end)
+    Enum.max_by(nodes, fn candidate ->
+      {Flock.Session.id("placement", {key, candidate}), candidate}
+    end)
   end
 end

@@ -14,25 +14,25 @@ defmodule Flock do
   use Supervisor
 
   @doc "Starts a supervision tree with one coordinator. The default coordinator name is Flock."
-  def start_link(opts), do: Supervisor.start_link(__MODULE__, opts)
+  def start_link(options), do: Supervisor.start_link(__MODULE__, options)
 
   @impl true
-  def init(opts) do
+  def init(options) do
     # Lookup must work from inside a child init, while the coordinator is waiting.
     :persistent_term.put(
-      {Flock, Keyword.get(opts, :name, Flock)},
-      Keyword.fetch!(opts, :namespace)
+      {Flock, Keyword.get(options, :name, Flock)},
+      Keyword.fetch!(options, :namespace)
     )
 
     latch = :atomics.new(1, [])
-    Supervisor.init([{Flock.Coordinator, {opts, latch}}], strategy: :one_for_one)
+    Supervisor.init([{Flock.Coordinator, {options, latch}}], strategy: :one_for_one)
   end
 
   @doc "Returns a conventional OTP child spec. Declare it on every eligible node."
-  def singleton(child, opts \\ []) do
+  def singleton(child, options \\ []) do
     spec = Supervisor.child_spec(child, [])
-    key = Keyword.get(opts, :key, spec.id)
-    name = Keyword.get(opts, :flock, __MODULE__)
+    key = Keyword.get(options, :key, spec.id)
+    name = Keyword.get(options, :flock, __MODULE__)
 
     %{
       id: {__MODULE__, name, key},
@@ -49,8 +49,8 @@ defmodule Flock do
 
   @doc "Returns a local or remote PID from the connected BEAM group, or nil."
   def whereis(key, server \\ __MODULE__) do
-    ns = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {ns, :worker, key}) |> List.first()
+    namespace = :persistent_term.get({Flock, server})
+    :pg.get_members(Flock.Groups, {namespace, :worker, key}) |> List.first()
   end
 
   @doc "A lookup address for GenServer.call/3 and cast/2. Flock handles registration."
@@ -58,7 +58,7 @@ defmodule Flock do
 
   @doc "Lists currently connected coordinator PIDs in this namespace."
   def members(server \\ __MODULE__) do
-    ns = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {ns, :ready})
+    namespace = :persistent_term.get({Flock, server})
+    :pg.get_members(Flock.Groups, {namespace, :ready})
   end
 end
