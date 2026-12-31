@@ -187,30 +187,32 @@ defmodule Flock.Coordinator do
   end
 
   defp heartbeat(%{discovery: {_, peers}} = state) when map_size(peers) == 0,
-    do: Session.query(state.session, "SELECT 1", state.timeout)
+    do: Session.heartbeat(state.session, state.timeout)
 
   defp heartbeat(state), do: Discovery.announce(state.session, state.discovery, state.timeout)
 
   defp connect(state) do
-    case Session.start_link(state.connection_options) do
-      {:ok, session} ->
-        case listen(session, state) do
-          :ok ->
-            :pg.join(Flock.Groups, {state.namespace, :ready}, self())
-            %{state | session: session, failures: 0}
+    with {:ok, session} <- Session.start_link(state.connection_options),
+         :ok <- handshake(session, state) do
+      :pg.join(Flock.Groups, {state.namespace, :ready}, self())
+      %{state | session: session, failures: 0}
+    else
+      _ -> %{state | failures: state.failures + 1}
+    end
+  end
 
-          :error ->
-            Process.exit(session, :kill)
-            %{state | failures: state.failures + 1}
-        end
-
-      _ ->
-        %{state | failures: state.failures + 1}
+  defp handshake(session, state) do
+    with {:ok, _} <- Session.heartbeat(session, state.timeout),
+         :ok <- listen(session, state) do
+      :ok
+    else
+      :error ->
+        Process.exit(session, :shutdown)
+        :error
     end
   end
 
   defp listen(_session, %{discovery: {_, peers}}) when map_size(peers) == 0, do: :ok
-
   defp listen(session, state), do: Discovery.listen(session, state.discovery, state.timeout)
 
   defp disconnect(%{session: nil} = state), do: state
@@ -218,7 +220,7 @@ defmodule Flock.Coordinator do
   defp disconnect(state) do
     :pg.leave(Flock.Groups, {state.namespace, :ready}, self())
     Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
-    Process.exit(state.session, :kill)
+    Process.exit(state.session, :shutdown)
     %{state | active: %{}, session: nil}
   end
 
@@ -241,13 +243,9 @@ defmodule Flock.Coordinator do
   end
 
   defp acquire(state, lock_id, entry) do
-    case Session.query(
-           state.session,
-           "SELECT pg_try_advisory_lock(#{lock_id}::bigint)",
-           state.timeout
-         ) do
-      {:ok, "t"} -> start_child(state, lock_id, entry)
-      {:ok, "f"} -> state
+    case Session.try_lock(state.session, lock_id, state.timeout) do
+      {:ok, true} -> start_child(state, lock_id, entry)
+      {:ok, false} -> state
       _ -> disconnect(state)
     end
   end
@@ -305,12 +303,8 @@ defmodule Flock.Coordinator do
   end
 
   defp release(state, lock_id) do
-    case Session.query(
-           state.session,
-           "SELECT pg_advisory_unlock(#{lock_id}::bigint)",
-           state.timeout
-         ) do
-      {:ok, "t"} -> state
+    case Session.unlock(state.session, lock_id, state.timeout) do
+      {:ok, true} -> state
       _ -> disconnect(state)
     end
   end
