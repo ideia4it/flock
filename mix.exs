@@ -15,6 +15,7 @@ defmodule Flock.MixProject do
         assets: %{"assets" => "assets"},
         extras: [
           "README.md",
+          "docs/use-cases.md",
           "docs/architecture.md",
           "docs/test-journeys.md",
           "docs/performance.md"

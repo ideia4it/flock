@@ -11,6 +11,42 @@ Run a scheduler on one Elixir node, or distribute a worker per account across se
 
 **Pre-release.** The library can restart a process on another node. Its memory stays behind. Persist any progress you need to recover and make external effects idempotent.
 
+## Get started with one recovery worker
+
+To use the checkout from another Mix project before the Hex release, add `{:flock, path: "../flock"}` to its dependencies.
+
+For an application with an existing Repo, add two entries after the Repo in your supervision tree. Start the same tree on each eligible node.
+
+```elixir
+children = [
+  MyApp.Repo,
+  {Flock, repo: MyApp.Repo, namespace: "billing"},
+  Flock.singleton(MyApp.Recovery)
+]
+
+Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+That is the complete Flock setup for a singleton. Use an ordinary, unnamed, long-lived OTP worker. By default its child spec ID is the lookup key. Call `Flock.whereis(MyApp.Recovery)` to find the visible owner. While the worker is starting or changing hands, lookup can return `nil`.
+
+Without a Repo, replace the Flock entry with `{Flock, namespace: "billing", connection: [database: "billing"]}`. Use the same writable database and namespace across replicas. Transaction pooling breaks session locks. Budget one connection per coordinator plus one when peer discovery is enabled.
+
+## Choose by use case
+
+| Goal | Declaration |
+| --- | --- |
+| [One recovery loop or scheduler](docs/use-cases.md#one-recovery-loop-per-cluster) | `Flock.singleton(MyApp.Recovery)` |
+| [Distribute a fixed set of consumers](docs/use-cases.md#a-fixed-set-of-partition-consumers) | One `Flock.singleton({MyApp.Consumer, partition}, key: {:partition, partition})` per partition |
+| [Create a worker when an account becomes active](docs/use-cases.md#one-worker-per-active-account) | Add `{Flock.DynamicSupervisor, name: MyApp.Accounts}` only for runtime declarations |
+
+For the account case, call this after the named supervisor has started:
+
+```elixir
+Flock.DynamicSupervisor.ensure_child(MyApp.Accounts, {MyApp.Account, 42}, key: {:account, 42})
+```
+
+The application must replay dynamic declarations after joins and restarts. The [use cases guide](docs/use-cases.md) covers retries, removal and recovery for each pattern.
+
 ## Try it locally
 
 Use Elixir 1.18, OTP 27 and an isolated PostgreSQL database. From a checkout, set the usual Postgrex environment variables, including `PGPASSWORD` if required.
@@ -22,39 +58,6 @@ mix run examples/counter.exs
 ```
 
 The example increments a per-account counter from 0 to 1 and a singleton from 10 to 11. It requests the account twice and checks that both requests return the same PID. Then it removes the account and drains the instance.
-
-To use the checkout from another Mix project before the Hex release, add `{:flock, path: "../flock"}` to its dependencies.
-
-## Declare a singleton
-
-Put Flock before the declarations in your application's supervision tree. Run the same tree on each eligible node.
-
-```elixir
-children = [
-  {Flock, namespace: "billing", connection: [database: "billing"]},
-  Flock.singleton(MyApp.Scheduler, key: :scheduler),
-  {Flock.DynamicSupervisor, name: MyApp.Accounts}
-]
-
-Supervisor.start_link(children, strategy: :one_for_one)
-```
-
-Use a unique namespace per application and environment. All participants must reach the same writable database. Use a direct connection or a session pool. Transaction pooling breaks ownership. Budget one database connection per coordinator and a second connection when peer discovery is enabled.
-
-## Start a worker on demand
-
-```elixir
-alias Flock.DynamicSupervisor, as: Pool
-
-key = {:account, 42}
-{:ok, pid} = Pool.ensure_child(MyApp.Accounts, {MyApp.Account, 42}, key: key)
-{:ok, ^pid} = Pool.ensure_child(MyApp.Accounts, {MyApp.Account, 42}, key: key)
-GenServer.call(Flock.via(key), :balance)
-```
-
-Use stable keys and the same child spec for each key. Flock registers the PID after startup. Use `Flock.via/1` on the caller side. Leave the worker unnamed. A lookup can return a stale PID during a handoff.
-
-Dynamic declarations reach currently visible pools. Redeclare desired keys from your application when peers join or recover. To retire an account, remove it from that source first and call `Pool.terminate_child(MyApp.Accounts, key)`.
 
 ## What happens during a deploy?
 

@@ -1,16 +1,63 @@
 defmodule Flock.DynamicSupervisor do
   @moduledoc """
-  A named set of dynamic declarations. Start the same pool on each node.
-  Declarations are sent to currently visible pool members. Reconcile them from
-  your application on joins and after partitions or pool restarts.
+  Declares workers whose keys become known at runtime.
+
+  For a fixed scheduler, use `Flock.singleton/2` alone. For accounts created
+  after boot, add a named supervisor on every eligible node:
+
+      children = [
+        {Flock, namespace: "billing", repo: MyApp.Repo},
+        {Flock.DynamicSupervisor, name: MyApp.Accounts}
+      ]
+
+      Supervisor.start_link(children, strategy: :one_for_one)
+
+  The name identifies a group of declarations, sometimes called a pool.
+  It does not allocate database connections or prestart any workers.
+
+      {:ok, pid} = Flock.DynamicSupervisor.ensure_child(
+        MyApp.Accounts, {MyApp.Account, 42}, key: {:account, 42}
+      )
+
+  Declarations live in memory and reach currently connected members. Replay
+  desired keys from your application after joins, partitions and restarts.
+  See [per-account workers](use-cases.html#one-worker-per-active-account).
   """
-  @doc "Returns an OTP child specification for a named pool."
+  @doc """
+  Builds an OTP child spec for a group of dynamic declarations.
+
+  The required `:name` is a local atom shared by convention across nodes.
+  Pass `:flock` when the coordinator uses a custom name.
+
+  ## Examples
+
+      iex> spec = Flock.DynamicSupervisor.child_spec(name: MyApp.Accounts)
+      iex> spec.id
+      MyApp.Accounts
+  """
   def child_spec(options) do
     name = Keyword.fetch!(options, :name)
     %{id: name, start: {Flock.Declarations, :start_link, [options]}}
   end
 
-  @doc "Declares a permanent child and waits for a visible owner. Timeout leaves the declaration active."
+  @doc """
+  Declares a worker on visible members and waits for a visible owner.
+
+  Pass a stable `:key` and the same child spec on every call. The optional
+  `:timeout` bounds the wait for discovery in milliseconds (default 1,000).
+  A timeout leaves the declaration active. Retry with the same key and spec.
+
+  Returns `{:ok, pid}`, `{:error, :timeout}`, `{:error, :conflict}` for an
+  incompatible declaration, or `{:error, :unavailable}` when a member cannot
+  accept the request. The local named supervisor must be running.
+
+  ## Examples
+
+      worker = {MyApp.Account, 42}
+      options = [key: {:account, 42}, timeout: 500]
+      {:ok, pid} = Flock.DynamicSupervisor.ensure_child(MyApp.Accounts, worker, options)
+      {:ok, ^pid} = Flock.DynamicSupervisor.ensure_child(MyApp.Accounts, worker, options)
+  """
   def ensure_child(pool, child, options) do
     key = Keyword.fetch!(options, :key)
     spec = Supervisor.child_spec(child, [])
@@ -46,7 +93,17 @@ defmodule Flock.DynamicSupervisor do
     end
   end
 
-  @doc "Withdraws a key on currently connected pool members. Stop its source of redeclarations first."
+  @doc """
+  Withdraws a key from currently visible members, contacting the visible owner last.
+
+  Remove the key from the application's desired set first. A disconnected
+  member can still hold a declaration. Reconcile removals when it returns.
+  Returns `:ok` on success or `{:error, :unavailable}` if a member cannot respond.
+
+  ## Examples
+
+      :ok = Flock.DynamicSupervisor.terminate_child(MyApp.Accounts, {:account, 42})
+  """
   def terminate_child(pool, key) do
     {_, namespace} = GenServer.call(pool, :info)
     owner = :pg.get_members(Flock.Groups, {namespace, :worker, key}) |> List.first()

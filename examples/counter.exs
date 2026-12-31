@@ -2,24 +2,27 @@
 Code.require_file("counter.ex", __DIR__)
 
 defmodule Example do
-  alias Flock.DynamicSupervisor, as: Pool
-
   def run do
     children = [
       {Flock, namespace: "counter-example", connection: []},
       Flock.singleton({Example.Counter, 10}, key: :shared),
-      {Pool, name: Example.Pool}
+      {Flock.DynamicSupervisor, name: Example.Accounts}
     ]
 
     {:ok, root} = Supervisor.start_link(children, strategy: :one_for_one)
 
     try do
       key = {:account, 42}
-      {:ok, pid} = Pool.ensure_child(Example.Pool, {Example.Counter, 0}, key: key)
-      {:ok, ^pid} = Pool.ensure_child(Example.Pool, {Example.Counter, 0}, key: key)
+
+      {:ok, pid} =
+        Flock.DynamicSupervisor.ensure_child(Example.Accounts, {Example.Counter, 0}, key: key)
+
+      {:ok, ^pid} =
+        Flock.DynamicSupervisor.ensure_child(Example.Accounts, {Example.Counter, 0}, key: key)
+
       IO.puts("Account: #{GenServer.call(Flock.via(key), :increment)}")
       IO.puts("Shared: #{GenServer.call(Flock.via(:shared), :increment)}")
-      :ok = Pool.terminate_child(Example.Pool, key)
+      :ok = Flock.DynamicSupervisor.terminate_child(Example.Accounts, key)
       :ok = Flock.drain()
     after
       Supervisor.stop(root)
