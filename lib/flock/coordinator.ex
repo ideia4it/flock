@@ -1,7 +1,7 @@
 defmodule Flock.Coordinator do
   @moduledoc false
   use GenServer, shutdown: :infinity
-  alias Flock.{Discovery, Handoff, Metrics, Placement, Session, Transfer}
+  alias Flock.{Discovery, Groups, Handoff, Metrics, Placement, Session, Transfer}
 
   def start_link({options, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
@@ -48,15 +48,15 @@ defmodule Flock.Coordinator do
       wanted: %{},
       active: %{},
       owners: %{},
+      groups: nil,
       failures: 0
     }
 
     # The registered name is already ours, so a rejected start never gets here and
     # cannot redirect lookups. Workers may look up siblings from their own init.
     :persistent_term.put({Flock, Keyword.get(options, :name, Flock)}, state.namespace)
-    :pg.join(Flock.Groups, {state.namespace, :metrics}, self())
     send(self(), :tick)
-    {:ok, state}
+    {:ok, regroup(state)}
   end
 
   @impl true
@@ -84,7 +84,7 @@ defmodule Flock.Coordinator do
   def handle_call({:stage, lock_id, token, snapshot}, _, state) do
     if status(state) == :ready and match?(%{handoff: %{enabled: true}}, state.wanted[lock_id]) and
          not Map.has_key?(state.active, lock_id) and not Map.has_key?(state.incoming, lock_id) do
-      :pg.join(Flock.Groups, {state.namespace, :receiving, lock_id}, self())
+      Groups.join({state.namespace, :receiving, lock_id}, self())
       Process.send_after(self(), {:expire, lock_id, token}, 30_000)
       offer = %{token: token, snapshot: snapshot, committed: false}
       {:reply, :ok, put_in(state.incoming[lock_id], offer)}
@@ -102,7 +102,7 @@ defmodule Flock.Coordinator do
       owners = Map.put_new_lazy(state.owners, owner, fn -> Process.monitor(owner) end)
       {handoff, spec} = Map.pop(spec, :handoff)
       {placement, spec} = Map.pop(spec, :placement, %{group: nil, weight: 1})
-      :pg.join(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
+      Groups.join(Placement.candidates(state.namespace, lock_id), self())
 
       entry = %{
         handoff: handoff,
@@ -145,6 +145,26 @@ defmodule Flock.Coordinator do
     end
   end
 
+  # Publish everything this coordinator knows. Joining is idempotent, so this also
+  # repairs a scope that restarted halfway through another update.
+  defp regroup(state) do
+    groups = Groups.monitor()
+    if is_nil(groups), do: Groups.retry()
+    Groups.join({state.namespace, :metrics}, self())
+    if status(state) == :ready, do: Groups.join({state.namespace, :ready}, self())
+
+    for {lock_id, _} <- state.wanted,
+        do: Groups.join(Placement.candidates(state.namespace, lock_id), self())
+
+    for {lock_id, _} <- state.incoming,
+        do: Groups.join({state.namespace, :receiving, lock_id}, self())
+
+    for {_, worker} <- state.active,
+        do: Groups.join({state.namespace, :worker, worker.key}, worker.pid)
+
+    %{state | groups: groups}
+  end
+
   @impl true
   def handle_info({:commit, lock_id, token}, state) do
     case state.incoming[lock_id] do
@@ -178,7 +198,10 @@ defmodule Flock.Coordinator do
     {:noreply, state}
   end
 
+  # The timer retries on its own. A round that finds the scope back need not wait.
   def handle_info(:tick, state) do
+    state = if is_nil(state.groups) && Process.whereis(Groups), do: regroup(state), else: state
+
     state =
       case status(state) do
         :draining ->
@@ -226,6 +249,11 @@ defmodule Flock.Coordinator do
         %{worker_supervisor: worker_supervisor} = state
       ),
       do: {:stop, {:supervisor_exit, reason}, state}
+
+  def handle_info({:DOWN, ref, _, _, _}, %{groups: ref} = state),
+    do: {:noreply, regroup(%{state | groups: nil})}
+
+  def handle_info(:regroup, %{groups: nil} = state), do: {:noreply, regroup(state)}
 
   def handle_info({:DOWN, ref, :process, pid, _}, state) do
     cond do
@@ -275,7 +303,7 @@ defmodule Flock.Coordinator do
   defp connect(state) do
     with {:ok, session} <- Session.start_link(state.connection_options),
          :ok <- handshake(session, state) do
-      :pg.join(Flock.Groups, {state.namespace, :ready}, self())
+      Groups.join({state.namespace, :ready}, self())
       Metrics.emit(state, [:session, :change], %{status: :ready})
       %{state | session: session, failures: 0}
     else
@@ -302,7 +330,7 @@ defmodule Flock.Coordinator do
   defp disconnect(%{session: nil} = state), do: state
 
   defp disconnect(state) do
-    :pg.leave(Flock.Groups, {state.namespace, :ready}, self())
+    Groups.leave({state.namespace, :ready}, self())
     Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
     Process.exit(state.session, :shutdown)
     state = Enum.reduce(Map.keys(state.incoming), state, &clear_snapshot(&2, &1))
@@ -352,7 +380,7 @@ defmodule Flock.Coordinator do
 
   defp clear_snapshot(state, lock_id) do
     if Map.has_key?(state.incoming, lock_id) do
-      :pg.leave(Flock.Groups, {state.namespace, :receiving, lock_id}, self())
+      Groups.leave({state.namespace, :receiving, lock_id}, self())
     end
 
     %{state | incoming: Map.delete(state.incoming, lock_id)}
@@ -379,7 +407,7 @@ defmodule Flock.Coordinator do
 
   defp waiting_for_transfer?(state, lock_id, %{handoff: %{enabled: true}}) do
     case state.incoming[lock_id] do
-      nil -> :pg.get_members(Flock.Groups, {state.namespace, :receiving, lock_id}) != []
+      nil -> Groups.members({state.namespace, :receiving, lock_id}) != []
       offer -> not offer.committed
     end
   end
@@ -450,7 +478,7 @@ defmodule Flock.Coordinator do
 
   defp register(state, lock_id, pid, key) do
     ref = Process.monitor(pid)
-    :pg.join(Flock.Groups, {state.namespace, :worker, key}, pid)
+    Groups.join({state.namespace, :worker, key}, pid)
 
     Metrics.emit(state, [:child, :start], %{
       key: key,
@@ -466,12 +494,12 @@ defmodule Flock.Coordinator do
     if Process.alive?(state.worker_supervisor),
       do: DynamicSupervisor.terminate_child(state.worker_supervisor, worker.pid)
 
-    :pg.leave(Flock.Groups, {state.namespace, :worker, worker.key}, worker.pid)
+    Groups.leave({state.namespace, :worker, worker.key}, worker.pid)
     Metrics.emit(state, [:child, :stop], %{reason: :shutdown})
   end
 
   defp remove(state, lock_id) do
-    :pg.leave(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
+    Groups.leave(Placement.candidates(state.namespace, lock_id), self())
     state = clear_snapshot(state, lock_id)
     relinquish(%{state | wanted: Map.delete(state.wanted, lock_id)}, lock_id)
   end

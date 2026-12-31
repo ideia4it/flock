@@ -7,6 +7,7 @@ defmodule Flock.Metrics do
 
   See the [event reference](telemetry.html) for measurements and metadata.
   """
+  alias Flock.Groups
 
   @doc """
   Collect one row per visible coordinator in parallel. Unresponsive members
@@ -17,7 +18,7 @@ defmodule Flock.Metrics do
   def snapshot(server \\ Flock, timeout \\ 350) do
     namespace = :persistent_term.get({Flock, server})
 
-    :pg.get_members(Flock.Groups, {namespace, :metrics})
+    Groups.members({namespace, :metrics})
     |> Task.async_stream(&read(&1, timeout), max_concurrency: 32, timeout: :infinity)
     |> Enum.map(fn {:ok, row} -> row end)
     |> Enum.sort_by(& &1.node)
@@ -69,7 +70,7 @@ defmodule Flock.Metrics do
       end)
 
     nodes =
-      :pg.get_members(Flock.Groups, {state.namespace, :metrics})
+      Groups.members({state.namespace, :metrics})
       |> Enum.map(&node/1)
       |> Enum.uniq()
       |> length()

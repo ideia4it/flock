@@ -1,6 +1,7 @@
 defmodule Flock.Declarations do
   @moduledoc false
   use GenServer
+  alias Flock.Groups
 
   def start_link(options),
     do: GenServer.start_link(__MODULE__, options, Keyword.take(options, [:name]))
@@ -26,11 +27,21 @@ defmodule Flock.Declarations do
         ]),
       pool: options[:name],
       monitor: nil,
+      groups: nil,
       namespace: nil
     }
 
-    {:ok, attach(state)}
+    {:ok, state |> attach() |> regroup()}
   end
+
+  defp regroup(state) do
+    groups = Groups.monitor()
+    if is_nil(groups), do: Groups.retry()
+    if state.pool && state.monitor, do: Groups.join(pool_group(state), self())
+    %{state | groups: groups}
+  end
+
+  defp pool_group(state), do: {state.namespace, :pool, state.pool}
 
   defp attach(state) do
     case Process.whereis(state.server) do
@@ -41,21 +52,27 @@ defmodule Flock.Declarations do
       pid ->
         ref = Process.monitor(pid)
         namespace = GenServer.call(pid, :namespace, :infinity)
-        if state.pool, do: :pg.join(Flock.Groups, {namespace, :pool, state.pool}, self())
+        state = %{state | monitor: ref, namespace: namespace}
+        if state.pool, do: Groups.join(pool_group(state), self())
 
         Enum.each(state.specs, fn {key, spec} ->
           :ok = GenServer.call(pid, {:declare, self(), key, spec}, :infinity)
         end)
 
-        %{state | monitor: ref, namespace: namespace}
+        state
     end
   end
 
   @impl true
   def handle_info({:DOWN, ref, _, _, _}, %{monitor: ref} = state) do
-    if state.pool, do: :pg.leave(Flock.Groups, {state.namespace, :pool, state.pool}, self())
+    if state.pool, do: Groups.leave(pool_group(state), self())
     {:noreply, attach(%{state | monitor: nil})}
   end
+
+  def handle_info({:DOWN, ref, _, _, _}, %{groups: ref} = state),
+    do: {:noreply, regroup(%{state | groups: nil})}
+
+  def handle_info(:regroup, %{groups: nil} = state), do: {:noreply, regroup(state)}
 
   def handle_info(:attach, state), do: {:noreply, attach(state)}
 

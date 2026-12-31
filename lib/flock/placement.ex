@@ -1,5 +1,6 @@
 defmodule Flock.Placement do
   @moduledoc false
+  alias Flock.Groups
 
   def spec(child, options) do
     weight = Keyword.get(options, :weight, 1)
@@ -21,7 +22,7 @@ defmodule Flock.Placement do
   def initial_targets(state, lock_id) do
     entry = state.wanted[lock_id]
 
-    case :pg.get_members(Flock.Groups, {state.namespace, :ready}) do
+    case Groups.members({state.namespace, :ready}) do
       [_] ->
         %{lock_id => state.balancer.choose_node(entry.key, [node()])}
 
@@ -31,14 +32,15 @@ defmodule Flock.Placement do
   end
 
   def plan(state) do
-    ready = :pg.get_members(Flock.Groups, {state.namespace, :ready}) |> MapSet.new()
+    ready = Groups.members({state.namespace, :ready}) |> MapSet.new()
 
     entries =
       Enum.map(state.wanted, fn {lock_id, entry} ->
-        owner =
-          :pg.get_members(Flock.Groups, {state.namespace, :worker, entry.key}) |> List.first()
-
-        Map.merge(entry.placement, %{id: lock_id, key: entry.key, owner: owner && node(owner)})
+        Map.merge(entry.placement, %{
+          id: lock_id,
+          key: entry.key,
+          owner: owner(state, lock_id, entry.key)
+        })
       end)
 
     {running, pending} = Enum.split_with(entries, & &1.owner)
@@ -56,10 +58,23 @@ defmodule Flock.Placement do
     |> then(fn {targets, _} -> {targets, move} end)
   end
 
+  # Local facts come from the coordinator. Groups lag and restart empty, so they
+  # only describe other nodes.
+  defp owner(state, lock_id, key) do
+    if Map.has_key?(state.active, lock_id) do
+      node()
+    else
+      owner = Groups.members({state.namespace, :worker, key}) |> List.first()
+      owner && node(owner)
+    end
+  end
+
+  # Planning requires a ready coordinator, which can run anything it declares.
   defp eligible(entry, namespace, ready) do
-    :pg.get_members(Flock.Groups, candidates(namespace, entry.id))
+    Groups.members(candidates(namespace, entry.id))
     |> Enum.filter(&MapSet.member?(ready, &1))
     |> Enum.map(&node/1)
+    |> then(&[node() | &1])
     |> Enum.uniq()
     |> Enum.sort()
   end

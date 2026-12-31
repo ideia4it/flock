@@ -209,7 +209,7 @@ defmodule Flock do
   """
   def whereis(key, server \\ __MODULE__) do
     namespace = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {namespace, :worker, key}) |> List.first()
+    Flock.Groups.members({namespace, :worker, key}) |> List.first()
   end
 
   @doc """
@@ -238,6 +238,6 @@ defmodule Flock do
   """
   def members(server \\ __MODULE__) do
     namespace = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {namespace, :ready})
+    Flock.Groups.members({namespace, :ready})
   end
 end
