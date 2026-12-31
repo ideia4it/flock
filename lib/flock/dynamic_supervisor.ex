@@ -27,7 +27,8 @@ defmodule Flock.DynamicSupervisor do
   Builds an OTP child spec for a group of dynamic declarations.
 
   The required `:name` is a local atom shared by convention across nodes.
-  Pass `:flock` when the coordinator uses a custom name.
+  Pass `:flock` when the coordinator uses a custom name. Optional defaults
+  `:anti_affinity` and `:weight` apply to each worker in the group.
 
   ## Examples
 
@@ -43,7 +44,7 @@ defmodule Flock.DynamicSupervisor do
   @doc """
   Declares a worker on visible members and waits for a visible owner.
 
-  Pass a stable `:key` and the same child spec on every call. The optional
+  Pass a stable `:key` and the same child spec, `:anti_affinity` and `:weight` on every call. The optional
   `:timeout` bounds the wait for discovery in milliseconds (default 1,000).
   A timeout leaves the declaration active. Retry with the same key and spec.
 
@@ -60,8 +61,8 @@ defmodule Flock.DynamicSupervisor do
   """
   def ensure_child(pool, child, options) do
     key = Keyword.fetch!(options, :key)
-    spec = Supervisor.child_spec(child, [])
-    {_, namespace} = GenServer.call(pool, :info)
+    {defaults, namespace} = GenServer.call(pool, :info)
+    spec = Flock.Placement.spec(child, Keyword.merge(defaults, options))
 
     targets = members(namespace, pool)
 

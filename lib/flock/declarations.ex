@@ -12,6 +12,7 @@ defmodule Flock.Declarations do
     state = %{
       server: Keyword.get(options, :flock, Flock),
       specs: Map.new(Keyword.get(options, :initial, [])),
+      defaults: Keyword.take(options, [:anti_affinity, :weight]),
       pool: options[:name],
       monitor: nil,
       namespace: nil
@@ -49,7 +50,7 @@ defmodule Flock.Declarations do
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
-  def handle_call(:info, _, state), do: {:reply, {state.server, state.namespace}, state}
+  def handle_call(:info, _, state), do: {:reply, {state.defaults, state.namespace}, state}
 
   def handle_call({:check, _, _}, _, %{monitor: nil} = state),
     do: {:reply, {:error, :unavailable}, state}

@@ -20,7 +20,7 @@ For an application with an existing Repo, add two entries after the Repo in your
 ```elixir
 children = [
   MyApp.Repo,
-  {Flock, repo: MyApp.Repo, namespace: "billing"},
+  {Flock, repo: MyApp.Repo},
   Flock.singleton(MyApp.Recovery)
 ]
 
@@ -29,7 +29,7 @@ Supervisor.start_link(children, strategy: :one_for_one)
 
 That is the complete Flock setup for a singleton. Use an ordinary, unnamed, long-lived OTP worker. By default its child spec ID is the lookup key. Call `Flock.whereis(MyApp.Recovery)` to find the visible owner. While the worker is starting or changing hands, lookup can return `nil`.
 
-Without a Repo, replace the Flock entry with `{Flock, namespace: "billing", connection: [database: "billing"]}`. Use the same writable database and namespace across replicas. Transaction pooling breaks session locks. Budget one connection per coordinator plus one when peer discovery is enabled.
+The namespace defaults to the Repo module. Keep any existing explicit namespace during upgrades to preserve lock identities. Without a Repo, replace the Flock entry with `{Flock, namespace: "billing", connection: [database: "billing"]}`. Use the same writable database and namespace across replicas. Transaction pooling breaks session locks. Budget one connection per coordinator plus one when peer discovery is enabled.
 
 ## Choose by use case
 
@@ -37,15 +37,29 @@ Without a Repo, replace the Flock entry with `{Flock, namespace: "billing", conn
 | --- | --- |
 | [One recovery loop or scheduler](docs/use-cases.md#one-recovery-loop-per-cluster) | `Flock.singleton(MyApp.Recovery)` |
 | [Distribute a fixed set of consumers](docs/use-cases.md#a-fixed-set-of-partition-consumers) | One `Flock.singleton({MyApp.Consumer, partition}, key: {:partition, partition})` per partition |
-| [Create a worker when an account becomes active](docs/use-cases.md#one-worker-per-active-account) | Add `{Flock.DynamicSupervisor, name: MyApp.Accounts}` only for runtime declarations |
+| [Create a worker when an account becomes active](docs/use-cases.md#one-worker-per-active-account) | Add `Flock.distributed(MyApp.Account)` |
 
 For the account case, call this after the named supervisor has started:
 
 ```elixir
-Flock.DynamicSupervisor.ensure_child(MyApp.Accounts, {MyApp.Account, 42}, key: {:account, 42})
+{:ok, pid} = Flock.start_child(MyApp.Account, 42)
 ```
 
 The application must replay dynamic declarations after joins and restarts. The [use cases guide](docs/use-cases.md) covers retries, removal and recovery for each pattern.
+
+## Spread heavy workers across nodes
+
+```elixir
+children = [
+  MyApp.Repo,
+  {Flock, repo: MyApp.Repo},
+  Flock.singleton(MyApp.VideoProcessor, anti_affinity: :heavy, weight: 10),
+  Flock.singleton(MyApp.ReportGenerator, anti_affinity: :heavy, weight: 5),
+  Flock.distributed(MyApp.Encoder, anti_affinity: :heavy)
+]
+```
+
+With one node, all workers can run. With more nodes, Flock prefers fewer workers from the same group, then less total weight. Healthy owners stay in place by default. Opt into `rebalance: :active` only for workers that can restart safely. See [placement and recovery](docs/use-cases.md#spread-compute-intensive-workers).
 
 ## Try it locally
 

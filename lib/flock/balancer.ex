@@ -2,7 +2,7 @@ defmodule Flock.Balancer do
   @moduledoc """
   Selects a preferred node for a new claim using rendezvous hashing.
 
-  Healthy workers stay in place when a node joins. Other candidates defer for
+  In passive mode healthy workers stay in place. Other candidates defer for
   one reconciliation round. PostgreSQL arbitrates competing attempts even when
   peers see different membership.
 
@@ -25,7 +25,7 @@ defmodule Flock.Balancer do
       {Flock, namespace: "billing", repo: MyApp.Repo, balancer: MyApp.Placement}
   """
   @doc """
-  Returns one of the available nodes for a key. Keep the choice deterministic,
+  Returns one of the candidates tied on group count and total weight. Keep the choice deterministic,
   fast and independent of list order.
 
   ## Examples
