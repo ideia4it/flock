@@ -61,6 +61,10 @@ children = [
 
 With one node, all workers can run. With more nodes, Flock prefers fewer workers from the same group, then less total weight. Healthy owners stay in place by default. Opt into `rebalance: :active` only for workers that can restart safely. See [placement and recovery](docs/use-cases.md#spread-compute-intensive-workers).
 
+## Preserve progress across restarts
+
+Use `handoff: true` and implement `Flock.Handoff` for planned moves. Add an application-owned checkpoint adapter for recovery after unexpected failures. See [State handoff and checkpoints](docs/handoff.md) for the four callback reasons, versioning and failure behavior.
+
 ## Try it locally
 
 Use Elixir 1.18, OTP 27 and an isolated PostgreSQL database. From a checkout, set the usual Postgrex environment variables, including `PGPASSWORD` if required.

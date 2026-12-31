@@ -1,7 +1,7 @@
 defmodule Flock.Coordinator do
   @moduledoc false
   use GenServer, shutdown: :infinity
-  alias Flock.{Discovery, Placement, Session}
+  alias Flock.{Discovery, Handoff, Placement, Session, Transfer}
 
   def start_link({options, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
@@ -44,6 +44,7 @@ defmodule Flock.Coordinator do
       timeout: Keyword.get(options, :query_timeout, 1000),
       balancer: Keyword.get(options, :balancer, Flock.Balancer),
       rebalance: Keyword.get(options, :rebalance, :passive),
+      incoming: %{},
       wanted: %{},
       active: %{},
       owners: %{},
@@ -60,7 +61,30 @@ defmodule Flock.Coordinator do
 
   def handle_call(:drain, _, state) do
     :atomics.put(state.drain_latch, 1, 1)
+
+    state =
+      Enum.reduce(Map.keys(state.active), state, fn lock_id, current ->
+        {_, updated} = migrate(current, lock_id, :drain, nil)
+        updated
+      end)
+
     {:reply, :ok, disconnect(state)}
+  end
+
+  def handle_call({:handoff, key, destination}, _, state) do
+    {result, state} = migrate(state, Session.id(state.namespace, key), :manual, destination)
+    {:reply, result, state}
+  end
+
+  def handle_call({:stage, lock_id, token, snapshot}, _, state) do
+    if status(state) == :ready and match?(%{handoff: %{enabled: true}}, state.wanted[lock_id]) and
+         not Map.has_key?(state.active, lock_id) and not Map.has_key?(state.incoming, lock_id) do
+      :pg.join(Flock.Groups, {state.namespace, :receiving, lock_id}, self())
+      Process.send_after(self(), {:expire, lock_id, token}, 30_000)
+      {:reply, :ok, put_in(state.incoming[lock_id], {token, snapshot})}
+    else
+      {:reply, :error, state}
+    end
   end
 
   def handle_call({:declare, owner, key, spec}, _, state) do
@@ -70,9 +94,19 @@ defmodule Flock.Coordinator do
       {:reply, {:error, :conflict}, state}
     else
       owners = Map.put_new_lazy(state.owners, owner, fn -> Process.monitor(owner) end)
+      {handoff, spec} = Map.pop(spec, :handoff)
       {placement, spec} = Map.pop(spec, :placement, %{group: nil, weight: 1})
       :pg.join(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
-      entry = %{owner: owner, key: key, spec: spec, placement: placement, misses: 0}
+
+      entry = %{
+        handoff: handoff,
+        owner: owner,
+        key: key,
+        spec: spec,
+        placement: placement,
+        misses: 0
+      }
+
       state = %{state | owners: owners, wanted: Map.put(state.wanted, lock_id, entry)}
       {:reply, :ok, state, {:continue, {:claim, lock_id}}}
     end
@@ -106,6 +140,39 @@ defmodule Flock.Coordinator do
   end
 
   @impl true
+  def handle_info({:commit, lock_id, token}, state) do
+    case state.incoming[lock_id] do
+      {^token, snapshot} ->
+        state = put_in(state.incoming[lock_id], {:committed, snapshot})
+        {:noreply, claim(state, lock_id, %{lock_id => node()})}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:expire, lock_id, token}, state) do
+    if match?({^token, _}, state.incoming[lock_id]) do
+      {:noreply, clear_snapshot(state, lock_id)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:checkpoint, lock_id, pid}, state) do
+    if match?(%{pid: ^pid}, state.active[lock_id]) do
+      entry = state.wanted[lock_id]
+
+      with {:ok, snapshot} <- Handoff.capture(pid, entry, :checkpoint, nil) do
+        Handoff.save(state.namespace, entry, snapshot)
+      end
+
+      schedule_checkpoint(entry, lock_id, pid)
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info(:tick, state) do
     state =
       case status(state) do
@@ -228,13 +295,49 @@ defmodule Flock.Coordinator do
     :pg.leave(Flock.Groups, {state.namespace, :ready}, self())
     Enum.each(state.active, fn {_, worker} -> stop(state, worker) end)
     Process.exit(state.session, :shutdown)
+    state = Enum.reduce(Map.keys(state.incoming), state, &clear_snapshot(&2, &1))
     %{state | active: %{}, session: nil}
   end
 
   defp reconcile(state) do
     {targets, move} = Placement.plan(state)
-    state = if Map.has_key?(state.active, move), do: relinquish(state, move), else: state
+
+    state =
+      case move do
+        {lock_id, destination} -> elem(migrate(state, lock_id, :rebalance, destination), 1)
+        nil -> state
+      end
+
     Enum.reduce(Map.keys(targets), state, &claim(&2, &1, targets))
+  end
+
+  defp migrate(state, lock_id, reason, destination) do
+    case {state.active[lock_id], state.wanted[lock_id]} do
+      {%{pid: pid}, %{handoff: %{enabled: true}} = entry} ->
+        case Transfer.prepare(state.namespace, lock_id, pid, entry, reason, destination) do
+          {:ok, target, token} ->
+            state = relinquish(state, lock_id)
+            send(target, {:commit, lock_id, token})
+            {:ok, state}
+
+          error ->
+            {error, state}
+        end
+
+      {%{}, _} when reason == :rebalance ->
+        {:ok, relinquish(state, lock_id)}
+
+      _ ->
+        {{:error, :unavailable}, state}
+    end
+  end
+
+  defp clear_snapshot(state, lock_id) do
+    if Map.has_key?(state.incoming, lock_id) do
+      :pg.leave(Flock.Groups, {state.namespace, :receiving, lock_id}, self())
+    end
+
+    %{state | incoming: Map.delete(state.incoming, lock_id)}
   end
 
   defp claim(state, lock_id, targets) do
@@ -245,6 +348,9 @@ defmodule Flock.Coordinator do
           Map.has_key?(state.active, lock_id) ->
         state
 
+      waiting_for_transfer?(state, lock_id, entry) ->
+        state
+
       entry.misses == 0 and targets[lock_id] != node() ->
         put_in(state.wanted[lock_id].misses, 1)
 
@@ -253,23 +359,54 @@ defmodule Flock.Coordinator do
     end
   end
 
+  defp waiting_for_transfer?(state, lock_id, %{handoff: %{enabled: true}}) do
+    case state.incoming[lock_id] do
+      nil -> :pg.get_members(Flock.Groups, {state.namespace, :receiving, lock_id}) != []
+      {token, _} -> is_reference(token)
+    end
+  end
+
+  defp waiting_for_transfer?(_, _, _), do: false
+
   defp acquire(state, lock_id, entry) do
     case Session.try_lock(state.session, lock_id, state.timeout) do
       {:ok, true} -> start_child(state, lock_id, entry)
-      {:ok, false} -> state
+      {:ok, false} -> clear_snapshot(state, lock_id)
       _ -> disconnect(state)
     end
   end
 
   defp start_child(state, lock_id, entry) do
+    snapshot =
+      case state.incoming[lock_id] do
+        {:committed, snapshot} -> {:ok, snapshot}
+        nil -> Handoff.load(state.namespace, entry)
+      end
+
     spec = Map.put(entry.spec, :restart, :temporary)
 
-    case DynamicSupervisor.start_child(state.worker_supervisor, spec) do
-      {:ok, pid} -> register(state, lock_id, pid, entry.key)
-      {:ok, pid, _} -> register(state, lock_id, pid, entry.key)
+    with true <- snapshot == :not_found or match?({:ok, _}, snapshot),
+         result when elem(result, 0) == :ok <-
+           DynamicSupervisor.start_child(state.worker_supervisor, spec) do
+      pid = elem(result, 1)
+
+      if snapshot == :not_found or Handoff.restore(pid, entry, elem(snapshot, 1)) == :ok do
+        schedule_checkpoint(entry, lock_id, pid)
+        register(clear_snapshot(state, lock_id), lock_id, pid, entry.key)
+      else
+        DynamicSupervisor.terminate_child(state.worker_supervisor, pid)
+        release(state, lock_id)
+      end
+    else
       _ -> release(state, lock_id)
     end
   end
+
+  defp schedule_checkpoint(%{handoff: %{interval: interval}}, lock_id, pid)
+       when is_integer(interval),
+       do: Process.send_after(self(), {:checkpoint, lock_id, pid}, interval)
+
+  defp schedule_checkpoint(_, _, _), do: :ok
 
   defp register(state, lock_id, pid, key) do
     ref = Process.monitor(pid)
@@ -295,6 +432,7 @@ defmodule Flock.Coordinator do
 
   defp remove(state, lock_id) do
     :pg.leave(Flock.Groups, Placement.candidates(state.namespace, lock_id), self())
+    state = clear_snapshot(state, lock_id)
     relinquish(%{state | wanted: Map.delete(state.wanted, lock_id)}, lock_id)
   end
 

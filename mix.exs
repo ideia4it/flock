@@ -16,6 +16,7 @@ defmodule Flock.MixProject do
         extras: [
           "README.md",
           "docs/use-cases.md",
+          "docs/handoff.md",
           "docs/architecture.md",
           "docs/test-journeys.md",
           "docs/performance.md"

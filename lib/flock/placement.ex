@@ -7,7 +7,9 @@ defmodule Flock.Placement do
     if not is_integer(weight) or weight <= 0,
       do: raise(ArgumentError, "weight must be a positive integer")
 
-    Map.put(Supervisor.child_spec(child, []), :placement, %{
+    Supervisor.child_spec(child, [])
+    |> Map.put(:handoff, Flock.Handoff.options(options))
+    |> Map.put(:placement, %{
       group: options[:anti_affinity],
       weight: weight
     })
@@ -88,7 +90,7 @@ defmodule Flock.Placement do
       source = score(load, entry.owner, entry.group)
 
       if Enum.any?(nodes, &improves?(source, score(load, &1, entry.group), entry)) do
-        entry.id
+        {entry.id, choose(entry, nodes, load, state.balancer)}
       end
     end)
   end
