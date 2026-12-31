@@ -24,7 +24,7 @@ jobs:
           elixir-version: '1.18.4'
           otp-version: '27.3'
       - run: mix deps.get --check-locked
-      - run: mix format --check-formatted
+      - run: mix format --migrate --check-formatted
       - run: mix compile --warnings-as-errors
       - run: mix credo --strict
       - run: mix test --cover --warnings-as-errors

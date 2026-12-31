@@ -74,7 +74,7 @@ defmodule Flock do
   def init(options) do
     options = Keyword.put_new_lazy(options, :namespace, fn -> Keyword.fetch!(options, :repo) end)
 
-    unless Keyword.get(options, :rebalance, :passive) in [:active, :passive],
+    if Keyword.get(options, :rebalance, :passive) not in [:active, :passive],
       do: raise(ArgumentError, "expected :active or :passive")
 
     # Lookup must work from inside a child init, while the coordinator is waiting.

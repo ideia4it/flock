@@ -27,13 +27,15 @@ Keep code, comments, documentation, test names and commit messages in English.
 
 ## Lint and verification
 
+Use `if` with an explicit condition instead of `unless`. CI uses the Elixir 1.18 formatter migration check to catch deprecated syntax.
+
 Enforce static source conventions through Credo. The one-module-per-file check belongs in Credo. Reserve ExUnit for behavior. Fix warnings and findings at their source without disabling checks.
 
 Run the following from the repository root before submitting changes. Set PGPORT and PGPASSWORD for the isolated local test database if needed.
 
 ```sh
 mix deps.get --check-locked
-mix format --check-formatted
+mix format --migrate --check-formatted
 mix compile --warnings-as-errors
 mix credo --strict
 mix test --cover --warnings-as-errors

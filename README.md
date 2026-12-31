@@ -101,7 +101,7 @@ Call `Flock.drain/0` before shutting down the old node. Pause intake first. Drai
 Tests use a disposable local database named `postgres`, user `postgres`, and the port and password from `PGPORT` and `PGPASSWORD`. They start a second BEAM VM and terminate a test backend. Keep them away from production.
 
 ```sh
-mix format --check-formatted
+mix format --migrate --check-formatted
 mix compile --warnings-as-errors
 mix credo --strict
 mix test --cover --warnings-as-errors

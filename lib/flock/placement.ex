@@ -4,7 +4,7 @@ defmodule Flock.Placement do
   def spec(child, options) do
     weight = Keyword.get(options, :weight, 1)
 
-    unless is_integer(weight) and weight > 0,
+    if not is_integer(weight) or weight <= 0,
       do: raise(ArgumentError, "weight must be a positive integer")
 
     Map.put(Supervisor.child_spec(child, []), :placement, %{
