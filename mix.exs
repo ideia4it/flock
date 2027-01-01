@@ -4,7 +4,7 @@ defmodule Flock.MixProject do
   def project do
     [
       app: :flock_otp,
-      version: "0.1.0",
+      version: "0.1.1",
       elixir: "~> 1.17",
       test_coverage: [summary: [threshold: 100]],
       description: "Distributed OTP process supervision with PostgreSQL advisory locks",
