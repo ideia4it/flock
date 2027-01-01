@@ -275,6 +275,15 @@ defmodule Flock.HandoffTest do
 
   @impl Flock.Checkpoint
   def load({_, :offline}), do: {:error, :offline}
+
+  def load({_, {:slow, test}}) do
+    send(test, {:loading, self()})
+
+    receive do
+      :finish -> :not_found
+    end
+  end
+
   def load(_), do: :not_found
 
   defp checkpointed(action) do
@@ -286,6 +295,26 @@ defmodule Flock.HandoffTest do
     :ok = GenServer.call(worker, {:set, {self(), action}, false})
     assert_receive {:saving, saver}, 500
     {worker, saver}
+  end
+
+  @tag capture_log: true
+  test "a checkpoint read that outlives its coordinator cannot start a worker" do
+    key = {:slow, self()}
+    options = [key: key, handoff_timeout: 1_500, checkpoint: [adapter: __MODULE__]]
+    start_supervised!(Flock.singleton({Worker, self()}, options))
+    assert_receive {:loading, outdated}, 500
+    [%{runner: runner}] = Map.values(:sys.get_state(Flock).active)
+    monitor = Process.monitor(runner)
+    Process.exit(Process.whereis(Flock), :kill)
+    assert_receive {:loading, current}, 750
+    send(current, :finish)
+    assert_receive {:started, replacement}, 500
+    assert eventually(fn -> Flock.whereis(key) == replacement end)
+
+    send(outdated, :finish)
+    assert_receive {:DOWN, ^monitor, :process, ^runner, _}, 500
+    assert :pong = GenServer.call(replacement, :ping)
+    refute_received {:started, _}
   end
 
   @tag capture_log: true

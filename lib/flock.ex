@@ -78,7 +78,17 @@ defmodule Flock do
       do: raise(ArgumentError, "expected :active or :passive")
 
     latch = :atomics.new(1, [])
-    Supervisor.init([{Flock.Coordinator, {options, latch}}], strategy: :one_for_one)
+    workers = Module.concat(Keyword.get(options, :name, __MODULE__), Workers)
+
+    # A new coordinator starts only after every worker of the previous one has
+    # stopped, however that coordinator ended.
+    Supervisor.init(
+      [
+        {DynamicSupervisor, name: workers},
+        {Flock.Coordinator, {options, latch, workers}}
+      ],
+      strategy: :one_for_all
+    )
   end
 
   @doc """

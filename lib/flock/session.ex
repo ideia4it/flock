@@ -1,8 +1,12 @@
 defmodule Flock.Session do
   @moduledoc false
+  # Holds the locks of one coordinator. They protect running workers, so a session
+  # that lost its coordinator stays open until the supervisor of its workers is
+  # gone too. The coordinator removes the link before it takes the first lock.
   use GenServer
 
-  def start_link(options), do: GenServer.start_link(__MODULE__, {self(), options})
+  def start_link(options, workers \\ self()),
+    do: GenServer.start_link(__MODULE__, {self(), workers, options})
 
   def id(namespace, key) do
     <<id::signed-64, _::binary>> =
@@ -42,7 +46,9 @@ defmodule Flock.Session do
   end
 
   @impl true
-  def init({owner, options}) do
+  def init({owner, workers, options}) do
+    Process.monitor(owner)
+
     # A replacement backend would silently lose every session lock.
     pool_options =
       Keyword.merge(options,
@@ -57,6 +63,7 @@ defmodule Flock.Session do
     {:ok,
      %{
        owner: owner,
+       workers: workers,
        connection: connection,
        start_listener: fn -> start_listener(options) end,
        listener: nil
@@ -104,4 +111,12 @@ defmodule Flock.Session do
     send(state.owner, {:announcement, self(), channel, payload})
     {:noreply, state}
   end
+
+  def handle_info({:DOWN, _, _, owner, _}, %{owner: owner} = state) do
+    Process.monitor(state.workers)
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, _, _, workers, _}, %{workers: workers} = state),
+    do: {:stop, :shutdown, state}
 end

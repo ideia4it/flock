@@ -518,6 +518,26 @@ defmodule FlockTest do
     assert eventually(fn -> Flock.whereis(:any) == replacement end)
   end
 
+  @tag capture_log: true
+  test "a killed coordinator or supervisor takes a blocked init along before the next one starts" do
+    start_supervised!(Flock.singleton(blocked_init(self()), key: :blocked))
+    assert_receive {:initializing, first}, 500
+
+    last =
+      for name <- [Flock, Flock.Workers], reduce: first do
+        blocked ->
+          monitor = Process.monitor(blocked)
+          Process.exit(Process.whereis(name), :kill)
+          assert_receive {:initializing, replacement}, 750
+          assert_received {:DOWN, ^monitor, :process, ^blocked, :killed}
+          replacement
+      end
+
+    send(last, :open)
+    assert eventually(fn -> Flock.whereis(:blocked) == last end)
+    refute_received {:initializing, _}
+  end
+
   test "reports from runners that no longer own a key are ignored" do
     worker = running(:any)
     lock_id = Flock.Session.id("test", :any)

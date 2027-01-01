@@ -9,7 +9,9 @@ flowchart TD
   F --> C[Coordinator]
   D -->|desired keys| C
   C -->|try lock| P[(PostgreSQL primary)]
-  C -->|start after grant| L[Runner, one per worker]
+  F --> V[Worker supervisor]
+  C -->|start after grant| V
+  V --> L[Runner, one per worker]
   L --> W[OTP worker]
   C -->|publish PID| G[Distributed pg group]
   U[Caller] -->|look up key| G
@@ -65,6 +67,8 @@ The coordinator confirms the lock connection with a heartbeat before accepting w
 
 All workers receive the stop request at the same time. A worker that has not finished starting cannot answer one, so Flock kills it. After an ambiguous reply the old session may still hold its locks. It stays open until the last worker has stopped, because closing it earlier would let another node start a second copy. The coordinator opens a new session only after that.
 
+A coordinator that crashes takes all of its workers along. The Flock supervisor starts the next coordinator only after they have stopped, and the old session keeps their locks until then. Running workers stop with their usual timeout. Workers that are still starting are killed.
+
 The session exposes specific operations. Postgrex binds advisory lock IDs as signed 64-bit integers and passes both arguments to `pg_notify` as parameters. For `LISTEN`, PostgreSQL expects an identifier. Flock accepts only the generated `flock_` prefix followed by 16 lowercase hexadecimal digits and delegates quoting to `Postgrex.Notifications`.
 
 ### Connect peers
@@ -103,6 +107,7 @@ Drain is idempotent. The supervisor owns a latch that survives coordinator resta
 | A node joins | Existing healthy workers stay put. |
 | A worker crashes | A remaining declaration retries after lock release. |
 | A session is lost | The node stops coordinated workers once it detects loss, even while another worker is blocked in a callback. Other sessions may already be competing. |
+| The coordinator crashes | Its workers stop under their locks. Then a new coordinator claims the declared keys again. Until it is up, `Flock.status/0` and `Flock.drain/0` exit because no coordinator is registered. |
 | The local process-group server restarts | Workers keep running under their locks. Lookups return nothing until each coordinator and pool has published its members again, usually within milliseconds. |
 | The database is down | No new claims succeed. Local unrelated processes can continue. |
 | A node drains | Admission closes and local children stop concurrently. Each lock is released once its worker has stopped, then the session closes. |

@@ -137,6 +137,33 @@ defmodule Flock.ShutdownTest do
   end
 
   @tag capture_log: true
+  test "the locks of a killed coordinator are held until its last worker has stopped" do
+    start_flock()
+    probe = start_supervised!({Postgrex, config()})
+    barrier = running_barrier(:slow, :infinity)
+    worker = running_worker(:quick)
+    monitor = Process.monitor(worker)
+    lock_id = [Flock.Session.id("stopping", :slow)]
+
+    # Another node that waits for the lock gets it as soon as it is free.
+    contender =
+      Task.async(fn -> Postgrex.query!(probe, "SELECT pg_advisory_lock($1)", lock_id) end)
+
+    Process.exit(Process.whereis(Flock), :kill)
+    assert_receive {:stopping, ^barrier}, 500
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :shutdown}, 500
+    assert Task.yield(contender, 100) == nil
+    assert Process.alive?(barrier)
+    refute_received {:started, _}
+
+    send(barrier, :finish)
+    assert %{num_rows: 1} = Task.await(contender, 500)
+    refute Process.alive?(barrier)
+    assert_receive {:started, _}, 750
+    refute_received {:init, _}
+  end
+
+  @tag capture_log: true
   test "a killed runner cannot leave its worker behind while the key moves on" do
     start_flock()
     orphan = running_barrier(:orphan, 20)

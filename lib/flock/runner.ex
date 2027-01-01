@@ -8,14 +8,15 @@ defmodule Flock.Runner do
   # the outcome, and the worker is always gone by then.
   use GenServer, restart: :temporary, shutdown: :infinity
   require Logger
-  alias Flock.{Handoff, Metrics, Transfer}
+  alias Flock.{Guard, Handoff, Metrics, Transfer}
 
   # The exit reason is the only report of an outcome, so the caller must monitor
-  # the runner before it does any work.
+  # the runner before it does any work. Its guard must be in place by then too.
   def start(supervisor, arguments) do
     {:ok, runner} = DynamicSupervisor.start_child(supervisor, {__MODULE__, arguments})
+    {:ok, guard} = DynamicSupervisor.start_child(supervisor, {Guard, runner})
     monitor = Process.monitor(runner, tag: {:runner_down, arguments.lock_id})
-    send(runner, :start)
+    send(runner, {:start, guard})
     {runner, monitor}
   end
 
@@ -67,11 +68,12 @@ defmodule Flock.Runner do
   end
 
   @impl true
-  def handle_info(:start, state) do
+  def handle_info({:start, guard}, state) do
     with {:ok, snapshot} <- load(state), {:ok, pid} <- launch(state.entry) do
       state = %{state | pid: pid, monitor: Process.monitor(pid)}
 
       if restore(state, snapshot) == :ok do
+        Guard.release(guard)
         send(state.coordinator, {:started, state.lock_id, self(), pid})
         schedule_checkpoint(state.entry)
         {:noreply, state}

@@ -6,13 +6,12 @@ defmodule Flock.Coordinator do
   use GenServer, shutdown: :infinity
   alias Flock.{Discovery, Groups, Metrics, Placement, Runner, Session}
 
-  def start_link({options, _} = arguments),
+  def start_link({options, _, _} = arguments),
     do: GenServer.start_link(__MODULE__, arguments, name: Keyword.get(options, :name, Flock))
 
   @impl true
-  def init({options, drain_latch}) do
+  def init({options, drain_latch, workers}) do
     Process.flag(:trap_exit, true)
-    {:ok, worker_supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one)
 
     connection_options =
       case Keyword.fetch(options, :connection) do
@@ -37,7 +36,7 @@ defmodule Flock.Coordinator do
     state = %{
       namespace: Keyword.fetch!(options, :namespace),
       drain_latch: drain_latch,
-      worker_supervisor: worker_supervisor,
+      worker_supervisor: Process.whereis(workers),
       session: nil,
       # A revoked session accepts no work and stays open until its workers stop.
       revoked: false,
@@ -264,14 +263,8 @@ defmodule Flock.Coordinator do
     end
   end
 
-  def handle_info({:EXIT, session, _}, %{session: session} = state),
+  def handle_info({:session_down, _, _, session, _}, %{session: session} = state),
     do: {:noreply, revoke(state)}
-
-  def handle_info(
-        {:EXIT, worker_supervisor, reason},
-        %{worker_supervisor: worker_supervisor} = state
-      ),
-      do: {:stop, {:supervisor_exit, reason}, state}
 
   def handle_info({:DOWN, ref, _, _, _}, %{groups: ref} = state),
     do: {:noreply, regroup(%{state | groups: nil})}
@@ -367,8 +360,11 @@ defmodule Flock.Coordinator do
   defp heartbeat(state), do: Discovery.announce(state.session, state.discovery, state.timeout)
 
   defp connect(state) do
-    with {:ok, session} <- Session.start_link(state.connection_options),
+    with {:ok, session} <- Session.start_link(state.connection_options, state.worker_supervisor),
          :ok <- handshake(session, state) do
+      # From here on the session decides when it ends. See `Flock.Session`.
+      Process.monitor(session, tag: :session_down)
+      Process.unlink(session)
       Groups.join({state.namespace, :ready}, self())
       Metrics.emit(state, [:session, :change], %{status: :ready})
       %{state | session: session, failures: 0}
@@ -591,8 +587,6 @@ defmodule Flock.Coordinator do
     pending = for {lock_id, %{stopping: false}} <- state.active, do: lock_id
     state = pending |> Enum.reduce(state, &stop(&2, &1)) |> await_workers()
     close(state)
-    if Process.alive?(state.worker_supervisor), do: Supervisor.stop(state.worker_supervisor)
-    :ok
   end
 
   # Losing the session here must still abort a blocked init.
@@ -604,7 +598,7 @@ defmodule Flock.Coordinator do
         {:noreply, state} = handle_info(message, state)
         await_workers(state)
 
-      {:EXIT, ^session, _} ->
+      {:session_down, _, _, ^session, _} ->
         await_workers(revoke(state))
     end
   end

@@ -5,9 +5,9 @@ The following 24 journeys are acceptance criteria. The ExUnit suite covers selec
 | Automated checks | What they exercise |
 | --- | --- |
 | test/cluster_test.exs | Two BEAM VMs discover each other, keep the original PID during a join, then start a fresh worker on the peer after drain. A process-group restart on one of them keeps its workers running and visible. |
-| test/shutdown_test.exs | A lock remains held during termination. A child crashing during shutdown or just before drain cannot restart locally. A callback blocked in init or terminate delays neither revocation nor other keys. An uncertain session keeps its locks until the last worker stops. A killed runner leaves no worker behind. |
-| test/handoff_test.exs | State moves between nodes or comes back from a checkpoint. A rejected snapshot falls back to the checkpoint. A slow or broken checkpoint store delays no revocation and never permits a clean start. |
-| test/flock_test.exs | Contention, backend and listener loss, literal notification payloads, invalid channel rejection, ambiguous replies, reconnection, pool conflicts, coordinator replacement and placement. A process-group crash keeps every worker and its PID. |
+| test/shutdown_test.exs | A lock remains held during termination. A child crashing during shutdown or just before drain cannot restart locally. A callback blocked in init or terminate delays neither revocation nor other keys. An uncertain session, or one whose coordinator was killed, keeps its locks until the last worker stops. A killed runner leaves no worker behind. |
+| test/handoff_test.exs | State moves between nodes or comes back from a checkpoint. A rejected snapshot falls back to the checkpoint. A slow or broken checkpoint store delays no revocation and never permits a clean start. A read that outlives its coordinator starts no worker. |
+| test/flock_test.exs | Contention, backend and listener loss, literal notification payloads, invalid channel rejection, ambiguous replies, reconnection, pool conflicts, coordinator replacement, including during a blocked init, and placement. A process-group crash keeps every worker and its PID. |
 
 Run `mix test --cover --slowest 5` with the database described in the README. The suite uses a suspended session process to simulate missing replies. It does not reproduce a network partition or a physical VM pause. Full three-node chaos, external effect deduplication and HTTP rollout tests remain separate lab work. See [Failures and performance](performance.md) for measurements.
 
