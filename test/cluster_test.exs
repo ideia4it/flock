@@ -79,9 +79,12 @@ defmodule Flock.ClusterTest do
     remote: remote
   } do
     assert Node.connect(remote)
-    options = [namespace: "passive", connection: config(), interval: 30]
+    # A node claims a key meant for another one after waiting a single round, so
+    # the test decides when each round runs.
+    options = [namespace: "passive", connection: config(), interval: 5_000]
     start_supervised!({Flock, options})
     start_supervised!(grouped(:video, 10))
+    send(Flock, :tick)
     assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
     original = Flock.whereis(:video)
 
@@ -96,11 +99,21 @@ defmodule Flock.ClusterTest do
     start_supervised!(grouped(:images, 5))
     start_supervised!(grouped(:reports, 1))
     keys = [:video, :images, :reports]
+    candidates = for key <- keys, do: {"passive", :candidate, Flock.Session.id("passive", key)}
+    remote_members = &:peer.call(peer, :pg, :get_members, [Flock.Groups, &1])
+    assert eventually(fn -> Enum.all?(candidates, &(length(remote_members.(&1)) == 2)) end)
+    assert eventually(fn -> remote_members.({"passive", :worker, :video}) == [original] end)
+    send({Flock, remote}, :tick)
     assert eventually(fn -> owners(keys) == [node(), remote, remote] end)
     assert Flock.whereis(:video) == original
     start_supervised!(Flock.singleton({Agent, &Map.new/0}, key: :local_only))
     assert eventually(fn -> owners([:local_only]) == [node()] end)
     :ok = :peer.call(peer, Flock, :drain, [])
+    assert eventually(fn -> owners(keys) == [node(), nil, nil] end)
+    # The server frees the locks shortly after the drained session closes.
+    probe = start_supervised!({Postgrex, config()})
+    assert eventually(fn -> not Enum.any?(keys -- [:video], &locked?(probe, "passive", &1)) end)
+    send(Flock, :tick)
     assert eventually(fn -> owners(keys) == [node(), node(), node()] end)
     assert Flock.whereis(:video) == original
   end
