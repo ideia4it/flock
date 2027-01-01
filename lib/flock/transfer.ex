@@ -1,12 +1,12 @@
 defmodule Flock.Transfer do
   @moduledoc false
-  alias Flock.{Handoff, Placement}
+  alias Flock.{Groups, Handoff, Placement}
 
   def prepare(namespace, lock_id, pid, entry, reason, destination) do
-    ready = :pg.get_members(Flock.Groups, {namespace, :ready})
+    ready = Groups.members({namespace, :ready})
 
     target =
-      :pg.get_members(Flock.Groups, Placement.candidates(namespace, lock_id))
+      Groups.members(Placement.candidates(namespace, lock_id))
       |> Enum.find(fn candidate ->
         candidate in ready and node(candidate) != node() and
           (is_nil(destination) or node(candidate) == destination)

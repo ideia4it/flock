@@ -77,14 +77,18 @@ defmodule Flock do
     if Keyword.get(options, :rebalance, :passive) not in [:active, :passive],
       do: raise(ArgumentError, "expected :active or :passive")
 
-    # Lookup must work from inside a child init, while the coordinator is waiting.
-    :persistent_term.put(
-      {Flock, Keyword.get(options, :name, Flock)},
-      Keyword.fetch!(options, :namespace)
-    )
-
     latch = :atomics.new(1, [])
-    Supervisor.init([{Flock.Coordinator, {options, latch}}], strategy: :one_for_one)
+    workers = Module.concat(Keyword.get(options, :name, __MODULE__), Workers)
+
+    # A new coordinator starts only after every worker of the previous one has
+    # stopped, however that coordinator ended.
+    Supervisor.init(
+      [
+        {DynamicSupervisor, name: workers},
+        {Flock.Coordinator, {options, latch, workers}}
+      ],
+      strategy: :one_for_all
+    )
   end
 
   @doc """
@@ -215,7 +219,7 @@ defmodule Flock do
   """
   def whereis(key, server \\ __MODULE__) do
     namespace = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {namespace, :worker, key}) |> List.first()
+    Flock.Groups.members({namespace, :worker, key}) |> List.first()
   end
 
   @doc """
@@ -244,6 +248,6 @@ defmodule Flock do
   """
   def members(server \\ __MODULE__) do
     namespace = :persistent_term.get({Flock, server})
-    :pg.get_members(Flock.Groups, {namespace, :ready})
+    Flock.Groups.members({namespace, :ready})
   end
 end

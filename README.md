@@ -18,7 +18,7 @@ Run a scheduler on one Elixir node, or distribute a worker per account across se
 Add Flock to your dependencies in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:flock_otp, "~> 0.1.0"}
+{:flock_otp, "~> 0.1.1"}
 ```
 
 For an application with an existing Repo, add two entries after the Repo in your supervision tree. Start the same tree on each eligible node.

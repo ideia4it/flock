@@ -26,7 +26,7 @@ Event names below use dotted notation. For example, `flock.lock.attempt` is emit
 | flock.handoff.transfer | count, duration | reason and result of preparation, before release |
 | flock.handoff.restore | count, duration | result (ok or error) |
 
-Samples run on reconciliation and disconnect. A stop event reports local termination or a monitored exit. An abrupt VM loss cannot emit a final event. A transfer reports preparation at the source. Check restore events separately to observe the destination.
+Samples run on reconciliation and disconnect. They count a worker once it has started. A stop event reports local termination or a monitored exit. An abrupt VM loss cannot emit a final event. A transfer reports preparation at the source. Check restore events separately to observe the destination.
 
 ## Phoenix metrics
 

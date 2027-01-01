@@ -52,7 +52,7 @@ Use stable data. Exclude PIDs, monitors, references, credentials and sockets. Ke
 | `:drain` | Call `Flock.drain()` before tearing down the application | Retry within the snapshot budget, then finish shutdown. |
 | `:checkpoint` | Periodic timer | Skip this write and keep the previous snapshot. |
 
-The context includes the key, source node, destination node (nil for storage), writer version and a relative deadline in milliseconds. The timeout bounds individual operations. Allow extra time for sequential workers, transport, adapter calls and OTP termination. A direct handoff requires a connected, ready peer declaring the same key with handoff enabled.
+The context includes the key, source node, destination node (nil for storage), writer version and a relative deadline in milliseconds. The timeout bounds individual operations. Workers are transferred concurrently, so size the adapter's connection pool for a drain that saves many snapshots together. Allow extra time for transport, adapter calls and OTP termination. A direct handoff requires a connected, ready peer declaring the same key with handoff enabled.
 
 ```mermaid
 sequenceDiagram
@@ -75,4 +75,11 @@ A manual request returns `:ok` after the source releases the worker. Check the r
 
 Checkpoints are optional and independent of direct transfers. Implement `Flock.Checkpoint` in your application. Store the opaque envelope under `{namespace, key}`. Return `:ok` from `save/2` and `{:ok, envelope}`, `:not_found` or `{:error, reason}` from `load/2`. Only `:not_found` permits a clean start. Remove obsolete records when retiring keys. A failed save leaves recovery dependent on the last successful write.
 
-The staged copy lives in memory. A lost destination, network partition or competing claimant can interrupt transfer. Uncommitted offers expire after 30 seconds. A crash may lose progress since the last durable checkpoint. Restore failures stop the unpublished child and release the lock. Keep effects idempotent. Checkpoints do not recover missing dynamic declarations.
+The staged copy lives in memory. A lost destination, network partition or competing claimant can interrupt transfer. A crash may lose progress since the last durable checkpoint.
+
+An offer reserves the key for its destination, and other nodes wait for it. The reservation ends 30 seconds after the offer, whether or not the source committed it:
+
+- If the worker fails to start, the destination keeps the snapshot and retries with it until the reservation ends.
+- If the `restore` callback rejects the snapshot, retrying would fail again. The destination stops the unpublished child, discards the snapshot and releases the lock at once. The next owner loads the last checkpoint. Without a checkpoint adapter it starts empty, so accept every version you may still receive.
+
+A checkpoint that fails to load or restore never permits a clean start. Keep effects idempotent. Checkpoints do not recover missing dynamic declarations.

@@ -23,6 +23,8 @@ defmodule Flock.DynamicSupervisor do
   desired keys from your application after joins, partitions and restarts.
   See [per-account workers](use-cases.html#one-worker-per-active-account).
   """
+  alias Flock.Groups
+
   @doc """
   Builds an OTP child spec for a group of dynamic declarations.
 
@@ -50,7 +52,8 @@ defmodule Flock.DynamicSupervisor do
 
   Returns `{:ok, pid}`, `{:error, :timeout}`, `{:error, :conflict}` for an
   incompatible declaration, or `{:error, :unavailable}` when a member cannot
-  accept the request. The local named supervisor must be running.
+  accept the request or local process groups are restarting. A rejected request
+  withdraws only its own declarations. The local named supervisor must be running.
 
   ## Examples
 
@@ -66,31 +69,8 @@ defmodule Flock.DynamicSupervisor do
 
     targets = members(namespace, pool)
 
-    with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec, []) do
-      await({namespace, :worker, key}, Keyword.get(options, :timeout, 1000))
-    end
-  end
-
-  # The initial snapshot and subscription are atomic, so even a fast start
-  # between broadcasting and waiting cannot be missed.
-  defp await(group, timeout) do
-    {ref, pids} = :pg.monitor(Flock.Groups, group)
-
-    try do
-      case pids do
-        [pid | _] -> {:ok, pid}
-        [] -> wait_for_join(ref, group, timeout)
-      end
-    after
-      :pg.demonitor(Flock.Groups, ref)
-    end
-  end
-
-  defp wait_for_join(ref, group, timeout) do
-    receive do
-      {^ref, :join, ^group, [pid | _]} -> {:ok, pid}
-    after
-      timeout -> {:error, :timeout}
+    with :ok <- broadcast(targets, {:check, key, spec}), :ok <- add(targets, key, spec) do
+      Groups.await({namespace, :worker, key}, Keyword.get(options, :timeout, 1000))
     end
   end
 
@@ -107,7 +87,7 @@ defmodule Flock.DynamicSupervisor do
   """
   def terminate_child(pool, key) do
     {_, namespace} = GenServer.call(pool, :info)
-    owner = :pg.get_members(Flock.Groups, {namespace, :worker, key}) |> List.first()
+    owner = Groups.members({namespace, :worker, key}) |> List.first()
 
     members(namespace, pool)
     |> Enum.sort_by(fn pid -> is_pid(owner) and node(pid) == node(owner) end)
@@ -115,31 +95,25 @@ defmodule Flock.DynamicSupervisor do
   end
 
   defp members(namespace, pool) do
-    [Process.whereis(pool) | :pg.get_members(Flock.Groups, {namespace, :pool, pool})]
+    [Process.whereis(pool) | Groups.members({namespace, :pool, pool})]
     |> Enum.uniq()
     |> Enum.sort()
   end
 
-  defp add([], _, _, _), do: :ok
-
-  defp add([pid | rest], key, spec, added) do
-    case request(pid, {:add, key, spec}) do
-      :ok ->
-        add(rest, key, spec, added)
-
-      :added ->
-        add(rest, key, spec, [pid | added])
-
-      error ->
-        Enum.each(added, &request(&1, {:remove, key}))
-        error
-    end
+  # Each member keeps the declaration tentative until this caller settles it. The
+  # outcome also reaches a member that timed out, because signals stay in order.
+  # Plain messages keep 0.1.0 members alive during a rolling upgrade.
+  defp add(targets, key, spec) do
+    result = broadcast(targets, {:add, key, spec})
+    outcome = if result == :ok, do: :commit, else: :rollback
+    Enum.each(targets, &send(&1, {outcome, key, self()}))
+    result
   end
 
   defp broadcast(targets, message) do
     Enum.reduce_while(targets, :ok, fn pid, _ ->
       case request(pid, message) do
-        :ok -> {:cont, :ok}
+        reply when reply in [:ok, :added] -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)

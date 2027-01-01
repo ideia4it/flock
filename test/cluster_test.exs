@@ -16,8 +16,11 @@ defmodule Flock.ClusterTest do
     on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
     :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:flock_otp])
-    :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/peer.exs")])
-    :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/resumable.exs")])
+
+    for file <- ~w(peer resumable worker) do
+      :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/#{file}.exs")])
+    end
+
     %{peer: peer, remote: remote}
   end
 
@@ -76,9 +79,12 @@ defmodule Flock.ClusterTest do
     remote: remote
   } do
     assert Node.connect(remote)
-    options = [namespace: "passive", connection: config(), interval: 30]
+    # A node claims a key meant for another one after waiting a single round, so
+    # the test decides when each round runs.
+    options = [namespace: "passive", connection: config(), interval: 5_000]
     start_supervised!({Flock, options})
     start_supervised!(grouped(:video, 10))
+    send(Flock, :tick)
     assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
     original = Flock.whereis(:video)
 
@@ -93,11 +99,21 @@ defmodule Flock.ClusterTest do
     start_supervised!(grouped(:images, 5))
     start_supervised!(grouped(:reports, 1))
     keys = [:video, :images, :reports]
+    candidates = for key <- keys, do: {"passive", :candidate, Flock.Session.id("passive", key)}
+    remote_members = &:peer.call(peer, :pg, :get_members, [Flock.Groups, &1])
+    assert eventually(fn -> Enum.all?(candidates, &(length(remote_members.(&1)) == 2)) end)
+    assert eventually(fn -> remote_members.({"passive", :worker, :video}) == [original] end)
+    send({Flock, remote}, :tick)
     assert eventually(fn -> owners(keys) == [node(), remote, remote] end)
     assert Flock.whereis(:video) == original
     start_supervised!(Flock.singleton({Agent, &Map.new/0}, key: :local_only))
     assert eventually(fn -> owners([:local_only]) == [node()] end)
     :ok = :peer.call(peer, Flock, :drain, [])
+    assert eventually(fn -> owners(keys) == [node(), nil, nil] end)
+    # The server frees the locks shortly after the drained session closes.
+    probe = start_supervised!({Postgrex, config()})
+    assert eventually(fn -> not Enum.any?(keys -- [:video], &locked?(probe, "passive", &1)) end)
+    send(Flock, :tick)
     assert eventually(fn -> owners(keys) == [node(), node(), node()] end)
     assert Flock.whereis(:video) == original
   end
@@ -124,6 +140,32 @@ defmodule Flock.ClusterTest do
       assert :ready = Flock.status()
       assert Enum.map(keys, &Flock.whereis/1) == settled
     end
+  end
+
+  test "active placement waits until every local worker has settled", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "settling", connection: config(), interval: 25, rebalance: :active]
+    start_supervised!({Flock, options})
+    start_supervised!(grouped(:video, 10))
+    start_supervised!(grouped(:images, 5))
+    keys = [:video, :images]
+    assert eventually(fn -> owners(keys) == [node(), node()] end)
+    start_supervised!(Flock.singleton(blocked_init(self()), key: :slow))
+    assert_receive {:initializing, blocked}, 500
+    start_remote(peer, [{Flock, options}, grouped(:video, 10), grouped(:images, 5)])
+    assert eventually(fn -> length(Flock.members()) == 2 end)
+
+    for _ <- 1..3 do
+      send(Flock, :tick)
+      assert :ready = Flock.status()
+      assert owners(keys) == [node(), node()]
+    end
+
+    send(blocked, :open)
+    assert eventually(fn -> Enum.sort(owners(keys)) == Enum.sort([node(), remote]) end)
   end
 
   test "concurrent requests share the group across nodes and recover on peer shutdown", %{
@@ -222,6 +264,48 @@ defmodule Flock.ClusterTest do
     end
   end
 
+  test "removing a worker interrupts its handoff and answers the caller", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+    options = [namespace: "interrupted", connection: config(), interval: 30]
+
+    child =
+      Flock.singleton({FlockLab.Resumable, self()},
+        key: :video,
+        handoff: true,
+        handoff_timeout: 300
+      )
+
+    start_supervised!({Flock, options})
+    start_supervised!(child)
+    assert eventually(fn -> is_pid(Flock.whereis(:video)) end)
+    owner = Flock.whereis(:video)
+    start_remote(peer, [{Flock, options}, child])
+    coordinator = :peer.call(peer, Process, :whereis, [Flock])
+    assert eventually(fn -> coordinator in Flock.members() end)
+    :ok = :sys.suspend(coordinator)
+
+    try do
+      request = Task.async(fn -> Flock.handoff(:video, remote) end)
+      assert_receive {:snapshot, ^owner, %{reason: :manual}}, 300
+      assert {:error, :unavailable} = Flock.handoff(:video, remote)
+      monitor = Process.monitor(owner)
+      :ok = stop_supervised(child.id)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :shutdown}, 150
+      assert {:error, :unavailable} = Task.await(request, 800)
+    after
+      :sys.resume(coordinator)
+    end
+
+    # The withdrawn node takes no further part. The peer starts from scratch.
+    assert eventually(fn ->
+             pid = Flock.whereis(:video)
+             is_pid(pid) and node(pid) == remote
+           end)
+  end
+
   test "active rebalancing waits for a safe snapshot and restores the selected key", %{
     peer: peer,
     remote: remote
@@ -250,5 +334,35 @@ defmodule Flock.ClusterTest do
     assert node(other) == remote
     assert eventually(fn -> Flock.whereis(key) == other end)
     refute Process.alive?(pid)
+  end
+
+  test "a process-group restart does not disrupt a healthy locked worker", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+
+    start_remote(peer, [
+      {Flock, namespace: "groups", connection: config(), interval: 5_000},
+      Flock.singleton({FlockLab.Worker, self()}, key: :worker)
+    ])
+
+    assert_receive {:started, worker}, 500
+    coordinator = :peer.call(peer, Process, :whereis, [Flock])
+    assert eventually(fn -> :peer.call(peer, Flock, :whereis, [:worker]) == worker end)
+    assert :pong = GenServer.call(worker, :ping)
+
+    scope = :peer.call(peer, Process, :whereis, [Flock.Groups])
+    {:ok, supervisor} = :peer.call(peer, :application, :get_supervisor, [:flock_otp])
+    assert :ok = Supervisor.terminate_child(supervisor, Flock.Groups)
+    assert {:ok, replacement} = Supervisor.restart_child(supervisor, Flock.Groups)
+    refute replacement == scope
+    assert :pong = GenServer.call(worker, :ping)
+
+    # A reconciliation round should restore visibility without discarding ownership.
+    send(coordinator, :tick)
+    assert :ready = Flock.status(coordinator)
+    assert ^worker = :peer.call(peer, Flock, :whereis, [:worker])
+    assert :pong = GenServer.call(worker, :ping)
   end
 end
