@@ -10,8 +10,14 @@ defmodule Flock.Runner do
   require Logger
   alias Flock.{Handoff, Metrics, Transfer}
 
-  def start(supervisor, arguments),
-    do: DynamicSupervisor.start_child(supervisor, {__MODULE__, arguments})
+  # The exit reason is the only report of an outcome, so the caller must monitor
+  # the runner before it does any work.
+  def start(supervisor, arguments) do
+    {:ok, runner} = DynamicSupervisor.start_child(supervisor, {__MODULE__, arguments})
+    monitor = Process.monitor(runner, tag: {:runner_down, arguments.lock_id})
+    send(runner, :start)
+    {runner, monitor}
+  end
 
   def start_link(arguments), do: GenServer.start_link(__MODULE__, arguments)
 
@@ -57,11 +63,11 @@ defmodule Flock.Runner do
   def init(arguments) do
     Process.flag(:trap_exit, true)
     Process.monitor(arguments.coordinator)
-    {:ok, Map.merge(arguments, %{pid: nil, monitor: nil}), {:continue, :start}}
+    {:ok, Map.merge(arguments, %{pid: nil, monitor: nil})}
   end
 
   @impl true
-  def handle_continue(:start, state) do
+  def handle_info(:start, state) do
     with {:ok, snapshot} <- load(state), {:ok, pid} <- launch(state.entry) do
       state = %{state | pid: pid, monitor: Process.monitor(pid)}
 
@@ -77,44 +83,6 @@ defmodule Flock.Runner do
     end
   end
 
-  defp finish(state, outcome), do: {:stop, {:shutdown, outcome}, state}
-
-  defp load(%{snapshot: nil} = state) do
-    case Handoff.load(state.namespace, state.entry) do
-      :not_found -> {:ok, :fresh}
-      {:ok, snapshot} -> {:ok, {:restore, snapshot}}
-      _ -> :error
-    end
-  end
-
-  defp load(state), do: {:ok, {:restore, state.snapshot}}
-
-  defp launch(%{key: key, spec: %{start: {module, function, arguments}} = spec}) do
-    with :ok <- :supervisor.check_childspecs([spec]),
-         result when elem(result, 0) == :ok <- apply(module, function, arguments) do
-      {:ok, elem(result, 1)}
-    else
-      :ignore -> :ignore
-      error -> failed(key, inspect(error))
-    end
-  catch
-    kind, reason -> failed(key, Exception.format(kind, reason, __STACKTRACE__))
-  end
-
-  defp failed(key, reason) do
-    Logger.error("Flock could not start #{inspect(key)}: #{reason}")
-    :error
-  end
-
-  defp restore(_, :fresh), do: :ok
-
-  defp restore(state, {:restore, snapshot}) do
-    Metrics.timed(state, [:handoff, :restore], %{}, fn ->
-      Handoff.restore(state.pid, state.entry, snapshot)
-    end)
-  end
-
-  @impl true
   def handle_info(:stop, state), do: finish(state, :stopped)
 
   def handle_info({:DOWN, monitor, _, _, _}, %{monitor: monitor} = state),
@@ -152,6 +120,43 @@ defmodule Flock.Runner do
   end
 
   def handle_info(_, state), do: {:noreply, state}
+
+  defp finish(state, outcome), do: {:stop, {:shutdown, outcome}, state}
+
+  defp load(%{snapshot: nil} = state) do
+    case Handoff.load(state.namespace, state.entry) do
+      :not_found -> {:ok, :fresh}
+      {:ok, snapshot} -> {:ok, {:restore, snapshot}}
+      _ -> :error
+    end
+  end
+
+  defp load(state), do: {:ok, {:restore, state.snapshot}}
+
+  defp launch(%{key: key, spec: %{start: {module, function, arguments}} = spec}) do
+    with :ok <- :supervisor.check_childspecs([spec]),
+         result when elem(result, 0) == :ok <- apply(module, function, arguments) do
+      {:ok, elem(result, 1)}
+    else
+      :ignore -> :ignore
+      error -> failed(key, inspect(error))
+    end
+  catch
+    kind, reason -> failed(key, Exception.format(kind, reason, __STACKTRACE__))
+  end
+
+  defp failed(key, reason) do
+    Logger.error("Flock could not start #{inspect(key)}: #{reason}")
+    :error
+  end
+
+  defp restore(_, :fresh), do: :ok
+
+  defp restore(state, {:restore, snapshot}) do
+    Metrics.timed(state, [:handoff, :restore], %{}, fn ->
+      Handoff.restore(state.pid, state.entry, snapshot)
+    end)
+  end
 
   # Snapshots and storage may use their whole timeout while the worker keeps
   # running. The operation runs in a task so that a stop request takes effect at

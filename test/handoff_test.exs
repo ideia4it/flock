@@ -215,6 +215,38 @@ defmodule Flock.HandoffTest do
     assert GenServer.call(Flock.whereis(:video, Standby), :read) == 42
   end
 
+  test "a snapshot is restored only once the coordinator can see it rejected" do
+    lock_id = Flock.Session.id(FlockLab, :rejected)
+    probe = start_supervised!({Flock.Session, config()})
+    assert {:ok, true} = Flock.Session.try_lock(probe, lock_id, 500)
+    start_supervised!(Flock.singleton({Resumable, self()}, key: :rejected, handoff: true))
+    token = make_ref()
+    snapshot = {%Context{reason: :manual, key: :rejected, version: 1}, :invalid}
+    assert :ok = GenServer.call(Flock, {:stage, lock_id, token, snapshot})
+    assert {:ok, true} = Flock.Session.unlock(probe, lock_id, 500)
+
+    # Pause the coordinator between the start of the runner and its next step.
+    coordinator = Process.whereis(Flock)
+    supervisor = :sys.get_state(coordinator).worker_supervisor
+    :ok = :sys.suspend(supervisor)
+    send(coordinator, {:commit, lock_id, token})
+
+    assert eventually(fn ->
+             Process.info(supervisor, :message_queue_len) == {:message_queue_len, 1}
+           end)
+
+    true = :erlang.suspend_process(coordinator)
+    :ok = :sys.resume(supervisor)
+    refute_receive {:restore, _, _, _}, 50
+    true = :erlang.resume_process(coordinator)
+
+    # One rejection is enough to give up the snapshot and start without it.
+    assert_receive {:restore, rejected, %Context{reason: :manual}, :invalid}, 500
+    assert eventually(fn -> is_pid(Flock.whereis(:rejected)) end)
+    assert Flock.whereis(:rejected) != rejected
+    refute_received {:restore, _, _, _}
+  end
+
   @tag capture_log: true
   test "a pending transfer keeps its reservation across a process-group crash" do
     child = %{id: :never, start: {Function, :identity, [:ignore]}}

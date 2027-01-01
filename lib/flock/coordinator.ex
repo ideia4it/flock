@@ -535,7 +535,7 @@ defmodule Flock.Coordinator do
   defp start_runner(state, lock_id, entry) do
     offer = state.incoming[lock_id]
 
-    {:ok, runner} =
+    {runner, monitor} =
       Runner.start(state.worker_supervisor, %{
         coordinator: self(),
         namespace: state.namespace,
@@ -546,7 +546,7 @@ defmodule Flock.Coordinator do
 
     put_in(state.active[lock_id], %{
       runner: runner,
-      ref: Process.monitor(runner, tag: {:runner_down, lock_id}),
+      ref: monitor,
       # Set once the worker is ready to be published.
       pid: nil,
       entry: entry,
