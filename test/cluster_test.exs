@@ -365,4 +365,104 @@ defmodule Flock.ClusterTest do
     assert ^worker = :peer.call(peer, Flock, :whereis, [:worker])
     assert :pong = GenServer.call(worker, :ping)
   end
+
+  # Stops the whole VM of the peer, as a suspended machine would. Returns a
+  # function that lets it continue.
+  defp suspend(peer) do
+    os_pid = :peer.call(peer, System, :pid, [])
+    signal = fn name -> {_, 0} = System.cmd("kill", [name, os_pid]) end
+    on_exit(fn -> signal.("-CONT") end)
+    signal.("-STOP")
+    fn -> signal.("-CONT") end
+  end
+
+  # What the server does once it gives up on a silent client.
+  defp end_session(probe, namespace, key) do
+    query = """
+    SELECT pg_terminate_backend(pid, 1000) FROM pg_locks
+    WHERE locktype = 'advisory' AND objsubid = 1 AND granted
+      AND (classid::bigint << 32) | objid::bigint = $1
+    """
+
+    lock_id = Flock.Session.id(namespace, key)
+    assert [[true]] = Postgrex.query!(probe, query, [lock_id]).rows
+  end
+
+  describe "suspended owner" do
+    setup %{remote: remote} do
+      assert Node.connect(remote)
+      %{probe: start_supervised!({Postgrex, config()})}
+    end
+
+    test "the server releases its lock within the lease", %{peer: peer, probe: probe} do
+      start_remote(peer, [
+        {Flock, namespace: "lease", connection: config(), interval: 25, lease: 300},
+        Flock.singleton({FlockLab.Worker, self()}, key: :worker)
+      ])
+
+      assert_receive {:started, _}, 500
+      assert locked?(probe, "lease", :worker)
+      suspend(peer)
+      assert eventually(fn -> not locked?(probe, "lease", :worker) end)
+    end
+
+    test "a peer that still sees it takes over once the lock is free", %{
+      peer: peer,
+      probe: probe
+    } do
+      options = [namespace: "visible", connection: config(), interval: 25]
+      child = Flock.singleton({FlockLab.Worker, self()}, key: :worker)
+      start_remote(peer, [{Flock, options}, child])
+      assert_receive {:started, original}, 500
+      start_supervised!({Flock, options})
+      start_supervised!(child)
+      assert eventually(fn -> length(Flock.members()) == 2 end)
+      assert eventually(fn -> Flock.whereis(:worker) == original end)
+
+      suspend(peer)
+      end_session(probe, "visible", :worker)
+      assert_receive {:started, replacement}, 500
+      assert node(replacement) == node()
+      assert eventually(fn -> Flock.whereis(:worker) == replacement end)
+    end
+
+    test "it cannot write after it resumes and its key has moved", %{
+      peer: peer,
+      remote: remote,
+      probe: probe
+    } do
+      Postgrex.query!(probe, "DROP TABLE IF EXISTS flock_test_writes", [])
+      Postgrex.query!(probe, "CREATE TABLE flock_test_writes (owner text)", [])
+      options = [namespace: "stale", connection: config(), interval: 25]
+      # The worker keeps the name of the pool it writes through.
+      worker = %{id: :writer, start: {Agent, :start_link, [Function, :identity, [FlockLab.Pool]]}}
+      children = [{Flock, options}, Flock.singleton(worker)]
+      start_remote(peer, [{Postgrex, [name: FlockLab.Pool] ++ config()} | children])
+      whereis = fn -> :peer.call(peer, Flock, :whereis, [:writer]) end
+      assert eventually(fn -> is_pid(whereis.()) end)
+      original = whereis.()
+      Enum.each(children, &start_supervised!/1)
+
+      write = fn owner ->
+        query = "INSERT INTO flock_test_writes (owner) VALUES ($1)"
+        :peer.call(peer, Agent, :get, [original, Postgrex, :query, [query, [owner]]])
+      end
+
+      assert {:ok, _} = write.("before")
+      # After a pause the worker may run before its coordinator does.
+      :ok = :peer.call(peer, :sys, :suspend, [Flock])
+      on_exit(fn -> :peer.call(peer, :sys, :resume, [Flock]) end)
+      resume = suspend(peer)
+      end_session(probe, "stale", :writer)
+      # Distribution gives up on the silent node and hides its worker.
+      true = Node.disconnect(remote)
+      assert eventually(fn -> owners([:writer]) == [node()] end)
+
+      resume.()
+      write.("after")
+      writes = Postgrex.query!(probe, "SELECT owner FROM flock_test_writes", []).rows
+      Postgrex.query!(probe, "DROP TABLE flock_test_writes", [])
+      assert writes == [["before"]]
+    end
+  end
 end
