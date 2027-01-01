@@ -114,6 +114,16 @@ Drain is idempotent. The supervisor owns a latch that survives coordinator resta
 
 A process paused during a network fault may resume after the database has released its lock. For payments or messages, record a durable operation ID and have the destination reject duplicates. When ordering matters, have the destination validate a durable monotonically increasing generation. Flock supplies neither a fencing token nor an exactly-once delivery protocol.
 
+A suspended VM is the longest such pause. It answers nobody, yet PostgreSQL may keep its session and its locks for as long as the connection looks alive, so no other node can take over. If the lock does end while other nodes still see the suspended node in the cluster, they keep treating it as the owner. When the VM resumes, its worker may write before its coordinator notices the loss. [Pull request 10](https://github.com/ideia4it/flock/pull/10) simulates these cases and holds a design for closing them. Until then, protect external effects as described above.
+
+Without discovery you can already limit how long a silent node keeps its locks. PostgreSQL 14 and later end a session that sends nothing for `idle_session_timeout`. Keep the value well above `interval` plus `query_timeout`, and expect a node that stalls for longer to lose its keys. The discovery listener is always idle, so the setting would end it too.
+
+```elixir
+{Flock,
+ namespace: "billing",
+ connection: [database: "billing", parameters: [idle_session_timeout: "5000"]]}
+```
+
 ## Observe a worker
 
 The telemetry event `[:flock, :child, :start]` has a count of one and includes the namespace, key and PID. Keep handlers quick. Avoid sensitive values in keys. Use `Flock.status/0` for local admission state and `Flock.members/0` for a snapshot of connected coordinators. Check the application itself for HTTP readiness.
