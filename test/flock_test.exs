@@ -1,6 +1,7 @@
 defmodule FlockTest do
   use ExUnit.Case
 
+  import ExUnit.CaptureLog
   import FlockLab
   alias Flock.DynamicSupervisor, as: PoolAPI
   alias FlockLab.PreferRemote
@@ -384,5 +385,212 @@ defmodule FlockTest do
     send(Pool, {:commit, :replaced, first})
     send(Pool, {:rollback, :replaced, second})
     assert :sys.get_state(Pool).specs == %{}
+  end
+
+  defp running(key) do
+    start_supervised!(Flock.singleton({Worker, self()}, key: key))
+    assert_receive {:started, worker}, 500
+    assert eventually(fn -> Flock.whereis(key) == worker end)
+    worker
+  end
+
+  test "a rejected coordinator start cannot change the live coordinator's registry" do
+    worker = running(:worker)
+    coordinator = Process.whereis(Flock)
+    conflicting = [namespace: "other", connection: config()]
+    assert {:error, _} = start_supervised({Flock, conflicting}, id: :conflicting)
+    assert Process.whereis(Flock) == coordinator
+    assert :ready = Flock.status()
+    assert :pong = GenServer.call(worker, :ping)
+    assert Flock.whereis(:worker) == worker
+  end
+
+  @tag options: [interval: 5_000]
+  test "a failed broadcast cannot withdraw a concurrent successful declaration" do
+    assert :ready = Flock.status()
+    lock_id = Flock.Session.id("test", :shared)
+    probe = start_supervised!({Flock.Session, config()})
+    assert {:ok, true} = Flock.Session.try_lock(probe, lock_id, 500)
+    backup = [name: Backup, namespace: "test", connection: config(), interval: 5_000]
+    start_supervised!({Flock, backup}, id: Backup)
+    assert :ready = Flock.status(Backup)
+
+    local = start_supervised!({PoolAPI, name: Pool})
+    other = start_supervised!({PoolAPI, name: Other, flock: Backup})
+    group = {"test", :pool, Pool}
+    :ok = :pg.join(Flock.Groups, group, other)
+    assert Enum.sort(:pg.get_members(Flock.Groups, group)) == [local, other]
+
+    # The second pool's preflight succeeds, but its coordinator rejects the key.
+    start_supervised!(Flock.singleton({Agent, &Map.new/0}, flock: Backup, key: :shared))
+    assert :ready = Flock.status(Backup)
+    :ok = :sys.suspend(Backup)
+    child = {Worker, self()}
+
+    {request, worker} =
+      try do
+        assert {:ok, true} = Flock.Session.unlock(probe, lock_id, 500)
+        assert 1 = :erlang.trace(other, true, [:receive])
+        request = Task.async(fn -> PoolAPI.ensure_child(Pool, child, key: :shared) end)
+        assert_receive {:trace, ^other, :receive, {:"$gen_call", _, {:add, :shared, _}}}, 500
+        assert_receive {:started, worker}, 500
+        assert eventually(fn -> Flock.whereis(:shared) == worker end)
+
+        # Model a membership change while the first broadcast is in flight.
+        # The first caller retains its target snapshot. The second sees only local.
+        :ok = :pg.leave(Flock.Groups, group, other)
+        assert {:ok, ^worker} = PoolAPI.ensure_child(Pool, child, key: :shared, timeout: 500)
+        {request, worker}
+      after
+        :erlang.trace(other, false, [:receive])
+        :ok = :sys.resume(Backup)
+      end
+
+    assert {:error, :conflict} = Task.await(request, 500)
+    # The pool has handled the rollback once it answers.
+    assert Map.has_key?(:sys.get_state(Pool).specs, :shared)
+    assert :ready = Flock.status()
+    assert Flock.whereis(:shared) == worker
+    assert :pong = GenServer.call(worker, :ping)
+  end
+
+  test "a blocked init holds up neither other keys nor the coordinator" do
+    start_supervised!(Flock.singleton(blocked_init(self()), key: :slow))
+    assert_receive {:initializing, blocked}, 500
+    worker = running(:quick)
+    assert [%{status: :ready, workers: 1, declared: 2}] = Flock.Metrics.snapshot()
+    assert Flock.whereis(:slow) == nil
+    assert :ok = stop_supervised({Flock, Flock, :quick})
+    assert eventually(fn -> not Process.alive?(worker) end)
+
+    send(blocked, :open)
+    assert eventually(fn -> Flock.whereis(:slow) == blocked end)
+    assert [%{workers: 1, declared: 1}] = Flock.Metrics.snapshot()
+  end
+
+  @tag options: [interval: 5_000], capture_log: true
+  test "session loss revokes a running worker while an unrelated init is blocked" do
+    assert :ready = Flock.status()
+    worker = running(:healthy)
+    assert :pong = GenServer.call(worker, :ping)
+    session = :sys.get_state(Flock).session
+    assert {:ok, backend} = Flock.Session.heartbeat(session, 500)
+    observer = start_supervised!({Postgrex, config()})
+    assert locked?(observer, "test", :healthy)
+    worker_ref = Process.monitor(worker)
+    session_ref = Process.monitor(session)
+    start_supervised!(Flock.singleton(blocked_init(self()), key: :blocked))
+    assert_receive {:initializing, blocked}, 500
+    blocked_ref = Process.monitor(blocked)
+
+    assert [[true]] =
+             Postgrex.query!(observer, "SELECT pg_terminate_backend($1, $2)", [backend, 500]).rows
+
+    # Another session can take the real lock while the init is still blocked.
+    refute locked?(observer, "test", :healthy)
+
+    # Drive session failure detection directly, independent of coordinator progress.
+    assert :error = Flock.Session.heartbeat(session, 500)
+    assert_receive {:DOWN, ^session_ref, :process, ^session, _}, 500
+
+    # Revocation must not depend on an unrelated worker completing init. That
+    # worker has lost its lock too, even though it ignores exit signals.
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, :shutdown}, 500
+    assert_receive {:DOWN, ^blocked_ref, :process, ^blocked, :killed}, 500
+
+    send(Flock, :tick)
+    send(Flock, :tick)
+    assert_receive {:started, recovered}, 500
+    assert eventually(fn -> Flock.whereis(:healthy) == recovered end)
+    assert_receive {:initializing, replacement}, 500
+    # A planned stop waits for init, so a blocked one would hold up the teardown.
+    send(replacement, :open)
+    assert eventually(fn -> Flock.whereis(:blocked) == replacement end)
+  end
+
+  @tag capture_log: true
+  test "a killed coordinator takes its workers along" do
+    worker = running(:any)
+    monitor = Process.monitor(worker)
+    Process.exit(Process.whereis(Flock), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :shutdown}, 500
+    assert_receive {:started, replacement}, 750
+    assert eventually(fn -> Flock.whereis(:any) == replacement end)
+  end
+
+  test "reports from runners that no longer own a key are ignored" do
+    worker = running(:any)
+    lock_id = Flock.Session.id("test", :any)
+    send(Flock, {:started, lock_id, self(), self()})
+    send(Flock, {:kept, lock_id, self(), :defer})
+    assert :ready = Flock.status()
+    assert :pg.get_members(Flock.Groups, {"test", :worker, :any}) == [worker]
+  end
+
+  def explode, do: raise("no configuration")
+
+  test "failed starts explain themselves and release the lock" do
+    probe = start_supervised!({Postgrex, config()})
+    raising = %{id: :raising, start: {__MODULE__, :explode, []}}
+    invalid = %{id: :invalid, start: {Agent, :start_link, []}, shutdown: -1}
+
+    log =
+      capture_log(fn ->
+        for spec <- [raising, invalid], do: start_supervised!(Flock.singleton(spec))
+        send(Flock, :tick)
+        assert :ready = Flock.status()
+        # Runners log before they exit, so their locks are free only afterwards.
+        assert eventually(fn -> map_size(:sys.get_state(Flock).active) == 0 end)
+
+        for key <- [:raising, :invalid],
+            do: assert(eventually(fn -> not locked?(probe, "test", key) end))
+      end)
+
+    assert log =~ "Flock could not start :raising: ** (RuntimeError) no configuration"
+    assert log =~ "Flock could not start :invalid: {:error, {:invalid_shutdown, -1}}"
+  end
+
+  @tag options: [interval: 5_000], capture_log: true
+  test "memberships return after a process-group crash without a reconciliation" do
+    assert :ready = Flock.status()
+    pool = start_supervised!({PoolAPI, name: Pool})
+    assert {:ok, worker} = PoolAPI.ensure_child(Pool, {Worker, self()}, key: :kept)
+    assert_receive {:started, ^worker}
+    Process.exit(Process.whereis(Flock.Groups), :kill)
+    assert eventually(fn -> Flock.whereis(:kept) == worker end)
+    assert eventually(fn -> Flock.members() == [Process.whereis(Flock)] end)
+    assert eventually(fn -> length(Flock.Metrics.snapshot()) == 1 end)
+    assert eventually(fn -> :pg.get_members(Flock.Groups, {"test", :pool, Pool}) == [pool] end)
+    assert GenServer.call(worker, :ping) == :pong
+
+    # A repeated join would leave a stale member behind after the only leave.
+    assert :ok = PoolAPI.terminate_child(Pool, :kept)
+    assert Flock.whereis(:kept) == nil
+    refute_received {:started, _}
+  end
+
+  @tag options: [interval: 5_000], capture_log: true
+  test "missing process groups hide workers but neither stop them nor crash callers" do
+    assert :ready = Flock.status()
+    start_supervised!({PoolAPI, name: Pool})
+    child = {Worker, self()}
+    assert {:ok, kept} = PoolAPI.ensure_child(Pool, child, key: :kept)
+    assert_receive {:started, ^kept}
+    coordinator = Process.whereis(Flock)
+    {:ok, supervisor} = :application.get_supervisor(:flock_otp)
+    on_exit(fn -> Supervisor.restart_child(supervisor, Flock.Groups) end)
+    :ok = Supervisor.terminate_child(supervisor, Flock.Groups)
+    assert Flock.whereis(:kept) == nil
+    assert {:error, :unavailable} = PoolAPI.ensure_child(Pool, child, key: :hidden)
+    assert_receive {:started, hidden}, 500
+    send(Flock, :tick)
+    assert :ready = Flock.status()
+
+    {:ok, _} = Supervisor.restart_child(supervisor, Flock.Groups)
+    assert eventually(fn -> Flock.whereis(:hidden) == hidden end)
+    assert {:ok, ^hidden} = PoolAPI.ensure_child(Pool, child, key: :hidden)
+    assert Flock.whereis(:kept) == kept
+    assert Process.whereis(Flock) == coordinator
+    refute_received {:started, _}
   end
 end

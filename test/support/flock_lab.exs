@@ -22,4 +22,30 @@ defmodule FlockLab do
       end
     end
   end
+
+  # Traps exits before blocking, so only a kill can end it during init.
+  def blocked_init(parent) do
+    {Agent,
+     fn ->
+       Process.flag(:trap_exit, true)
+       send(parent, {:initializing, self()})
+
+       receive do
+         :open -> :opened
+       end
+     end}
+  end
+
+  def locked?(probe, namespace, key) do
+    lock_id = Flock.Session.id(namespace, key)
+
+    case Postgrex.query!(probe, "SELECT pg_try_advisory_lock($1)", [lock_id]).rows do
+      [[true]] ->
+        Postgrex.query!(probe, "SELECT pg_advisory_unlock($1)", [lock_id])
+        false
+
+      [[false]] ->
+        true
+    end
+  end
 end

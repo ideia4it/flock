@@ -16,8 +16,11 @@ defmodule Flock.ClusterTest do
     on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
     :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:flock_otp])
-    :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/peer.exs")])
-    :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/resumable.exs")])
+
+    for file <- ~w(peer resumable worker) do
+      :peer.call(peer, Code, :require_file, [Path.join(__DIR__, "support/#{file}.exs")])
+    end
+
     %{peer: peer, remote: remote}
   end
 
@@ -137,8 +140,8 @@ defmodule Flock.ClusterTest do
     start_supervised!(grouped(:images, 5))
     keys = [:video, :images]
     assert eventually(fn -> owners(keys) == [node(), node()] end)
-    start_supervised!(Flock.singleton({FlockLab.Gate, {self(), nil}}, key: :slow))
-    assert_receive {:initializing, gate}, 500
+    start_supervised!(Flock.singleton(blocked_init(self()), key: :slow))
+    assert_receive {:initializing, blocked}, 500
     start_remote(peer, [{Flock, options}, grouped(:video, 10), grouped(:images, 5)])
     assert eventually(fn -> length(Flock.members()) == 2 end)
 
@@ -148,7 +151,7 @@ defmodule Flock.ClusterTest do
       assert owners(keys) == [node(), node()]
     end
 
-    send(gate, :open)
+    send(blocked, :open)
     assert eventually(fn -> Enum.sort(owners(keys)) == Enum.sort([node(), remote]) end)
   end
 
@@ -318,5 +321,35 @@ defmodule Flock.ClusterTest do
     assert node(other) == remote
     assert eventually(fn -> Flock.whereis(key) == other end)
     refute Process.alive?(pid)
+  end
+
+  test "a process-group restart does not disrupt a healthy locked worker", %{
+    peer: peer,
+    remote: remote
+  } do
+    assert Node.connect(remote)
+
+    start_remote(peer, [
+      {Flock, namespace: "groups", connection: config(), interval: 5_000},
+      Flock.singleton({FlockLab.Worker, self()}, key: :worker)
+    ])
+
+    assert_receive {:started, worker}, 500
+    coordinator = :peer.call(peer, Process, :whereis, [Flock])
+    assert eventually(fn -> :peer.call(peer, Flock, :whereis, [:worker]) == worker end)
+    assert :pong = GenServer.call(worker, :ping)
+
+    scope = :peer.call(peer, Process, :whereis, [Flock.Groups])
+    {:ok, supervisor} = :peer.call(peer, :application, :get_supervisor, [:flock_otp])
+    assert :ok = Supervisor.terminate_child(supervisor, Flock.Groups)
+    assert {:ok, replacement} = Supervisor.restart_child(supervisor, Flock.Groups)
+    refute replacement == scope
+    assert :pong = GenServer.call(worker, :ping)
+
+    # A reconciliation round should restore visibility without discarding ownership.
+    send(coordinator, :tick)
+    assert :ready = Flock.status(coordinator)
+    assert ^worker = :peer.call(peer, Flock, :whereis, [:worker])
+    assert :pong = GenServer.call(worker, :ping)
   end
 end
